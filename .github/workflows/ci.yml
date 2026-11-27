@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: mairp
+          POSTGRES_USER: mairp
+          POSTGRES_PASSWORD: mairp
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U mairp -d mairp"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      MAIRP_DATABASE_URL: postgresql+asyncpg://mairp_app:mairp_app@localhost:5433/mairp
+      MAIRP_ADMIN_DATABASE_URL: postgresql+asyncpg://mairp:mairp@localhost:5433/mairp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: 安装依赖
+        run: uv sync --frozen
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: 迁移
+        run: uv run alembic upgrade head
+      - name: 初始化应用角色
+        run: uv run python -m src.db.bootstrap
+      - name: 测试
+        run: uv run pytest -q

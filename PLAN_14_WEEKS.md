@@ -231,3 +231,30 @@
 | 交付形态 | 演示级原型 | 可上线平台(第 1 期) + 生产加固(第 2 期) |
 
 6–7 周原型的编排、治理、审批、审计、测评代码全部为本计划复用,不产生废弃工作。
+
+## 6. 执行进度
+
+### W1 工程与数据底座(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| 仓库与工程化 | uv 管理依赖并生成锁文件;ruff(lint + format) | pyproject.toml、uv.lock |
+| docker-compose | PostgreSQL 16 + pgvector 镜像,健康检查,持久化卷 | docker-compose.yml |
+| CI | ruff check / format + alembic + 角色初始化 + pytest,PG service 容器 | .github/workflows/ci.yml |
+| 数据模型 | README §8 全部 8 张表 + 外键、索引、severity 约束;alembic 初始迁移 | src/db/models.py、src/db/migrations/versions/0001_initial.py |
+| audit_log 收回 UPDATE/DELETE | 数据库触发器拒绝 UPDATE/DELETE/TRUNCATE;应用角色 mairp_app 上同步收回权限(双保险) | 0001_initial.py、src/db/bootstrap.py |
+| FastAPI 控制面骨架 | POST /api/v1/incidents、GET /api/v1/incidents/{id}、告警 webhook stub、SSE stub、/healthz | src/api/ |
+| 一键起环境 | `make dev`;Windows 等价入口 `scripts\dev.ps1 -Task dev` | Makefile、scripts/dev.ps1 |
+
+验收证据:
+
+- `pytest`:10 passed(含"audit_log 拒绝改写""应用角色无审计写权限""SSE 端到端"用例);
+- 手工 HTTP:创建事故 → 落库 → GET 返回同一条记录,audit_log 同步落 `incident.created`;
+- 角色隔离:owner 角色 `mairp` 仅用于迁移/建角色;控制面 `mairp_app` 对 audit_log 只有 SELECT / INSERT。
+
+偏差与说明:
+
+1. 本机 5432 已被既有 PostgreSQL 19 占用,compose 宿主端口改为 **5433**(容器内仍是 5432),由 `MAIRP_DATABASE_URL` / `MAIRP_ADMIN_DATABASE_URL` 配置;
+2. Windows 无 make,提供 `scripts\dev.ps1` 覆盖 make 的 dev/test/lint/migrate/down 目标;
+3. 迁移中已启用 `vector` 扩展(pgvector 镜像自带),向量表与检索在 W6 落地;
+4. CI 工作流已就绪但尚未在 GitHub 上真实触发,本地按同一组命令(ruff + alembic + bootstrap + pytest)验证通过。
