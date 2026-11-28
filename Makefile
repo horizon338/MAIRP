@@ -22,6 +22,7 @@ run:
 dev: db wait migrate bootstrap run
 
 test: migrate bootstrap
+	$(PY) alembic check
 	$(PY) pytest -q
 
 lint:

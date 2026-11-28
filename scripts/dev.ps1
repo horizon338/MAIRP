@@ -39,6 +39,7 @@ switch ($Task) {
     "test"      {
         Invoke-Migrate
         Invoke-Bootstrap
+        Invoke-Step "alembic check (model/migration drift)" { uv run alembic check }
         Invoke-Step "pytest" { uv run pytest -q }
     }
     "lint"      {

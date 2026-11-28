@@ -38,6 +38,8 @@ jobs:
           uv run ruff format --check .
       - name: 迁移
         run: uv run alembic upgrade head
+      - name: 模型与迁移一致性
+        run: uv run alembic check
       - name: 初始化应用角色
         run: uv run python -m src.db.bootstrap
       - name: 测试

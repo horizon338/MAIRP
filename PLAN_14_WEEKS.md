@@ -240,7 +240,7 @@
 |---|---|---|
 | 仓库与工程化 | uv 管理依赖并生成锁文件;ruff(lint + format) | pyproject.toml、uv.lock |
 | docker-compose | PostgreSQL 16 + pgvector 镜像,健康检查,持久化卷 | docker-compose.yml |
-| CI | ruff check / format + alembic + 角色初始化 + pytest,PG service 容器 | .github/workflows/ci.yml |
+| CI | ruff check / format + alembic upgrade + alembic check(模型/迁移漂移检测)+ 角色初始化 + pytest,PG service 容器 | .github/workflows/ci.yml |
 | 数据模型 | README §8 全部 8 张表 + 外键、索引、severity 约束;alembic 初始迁移 | src/db/models.py、src/db/migrations/versions/0001_initial.py |
 | audit_log 收回 UPDATE/DELETE | 数据库触发器拒绝 UPDATE/DELETE/TRUNCATE;应用角色 mairp_app 上同步收回权限(双保险) | 0001_initial.py、src/db/bootstrap.py |
 | FastAPI 控制面骨架 | POST /api/v1/incidents、GET /api/v1/incidents/{id}、告警 webhook stub、SSE stub、/healthz | src/api/ |
