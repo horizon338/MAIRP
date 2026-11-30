@@ -53,9 +53,8 @@ async def investigate_stub(state: IncidentState, config: RunnableConfig) -> dict
 
 
 async def approval_gate(state: IncidentState, config: RunnableConfig) -> dict[str, Any]:
-    """Command(resume) 的注入点;require_approval 关闭时直接放行。"""
-    configurable = config.get("configurable", {})
-    if configurable.get("require_approval"):
+    """Command(resume) 的注入点;审批要求来自状态,重启续跑不会丢失。"""
+    if state.get("pending_approval"):
         decision = interrupt(
             {
                 "type": "approval_request",

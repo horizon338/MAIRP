@@ -1,5 +1,10 @@
-"""按 thread_id(事故 id)启动 / 续跑 / 注入审批结果。"""
+"""按 thread_id(事故 id)启动 / 续跑 / 注入审批结果。
 
+并发约束:同一 thread 的启动/续跑在本进程内串行,避免两个请求同时推进同一张图。
+跨进程(如服务与 CLI 同时操作)仍需上层去重,W10 引入动作幂等键后会补齐。
+"""
+
+import asyncio
 from typing import Any
 from uuid import UUID
 
@@ -7,6 +12,8 @@ from langgraph.types import Command, StateSnapshot
 
 from src.db.models import Incident
 from src.graph.state import IncidentState
+
+_thread_locks: dict[str, asyncio.Lock] = {}
 
 
 class GraphNotStarted(Exception):
@@ -17,23 +24,31 @@ class NoPendingInterrupt(Exception):
     """当前没有等待注入的中断。"""
 
 
-def thread_config(
-    incident_id: UUID | str,
-    *,
-    require_approval: bool = False,
-    node_delay_ms: int = 0,
-) -> dict[str, Any]:
-    """thread_id 与事故一一对应;其余配置在 resume 时必须保持一致。"""
+def _thread_lock(incident_id: UUID | str) -> asyncio.Lock:
+    key = str(incident_id)
+    lock = _thread_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _thread_locks[key] = lock
+    return lock
+
+
+def clear_thread_locks() -> None:
+    """关闭运行时后重置;锁绑定事件循环,不能跨进程生命周期复用。"""
+    _thread_locks.clear()
+
+
+def thread_config(incident_id: UUID | str, *, node_delay_ms: int = 0) -> dict[str, Any]:
+    """thread_id 与事故一一对应;仅放演示用延迟,控制流不依赖 config。"""
     return {
         "configurable": {
             "thread_id": str(incident_id),
-            "require_approval": require_approval,
             "node_delay_ms": node_delay_ms,
         }
     }
 
 
-def initial_state(incident: Incident) -> IncidentState:
+def initial_state(incident: Incident, *, require_approval: bool = False) -> IncidentState:
     return {
         "incident_id": str(incident.id),
         "severity": incident.severity,
@@ -41,7 +56,8 @@ def initial_state(incident: Incident) -> IncidentState:
         "facts": [],
         "hypotheses": [],
         "proposed_actions": [],
-        "pending_approval": None,
+        # 审批要求随状态一起 checkpoint:进程重启后仍会进入闸门
+        "pending_approval": {"required": True} if require_approval else None,
         "comms": [],
         "summary": f"事故《{incident.title}》。",
         "rounds": 0,
@@ -56,20 +72,21 @@ async def advance(
     node_delay_ms: int = 0,
 ) -> StateSnapshot:
     """启动或续跑;已完成/等待审批时直接返回当前快照,不重复执行节点。"""
-    config = thread_config(
-        incident.id, require_approval=require_approval, node_delay_ms=node_delay_ms
-    )
-    snapshot = await graph.aget_state(config)
+    async with _thread_lock(incident.id):
+        config = thread_config(incident.id, node_delay_ms=node_delay_ms)
+        snapshot = await graph.aget_state(config)
 
-    if snapshot.values:
-        if snapshot.interrupts or not snapshot.next:
-            return snapshot
-        # 进程被杀后恢复:输入为 None,从最近 checkpoint 继续
-        await graph.ainvoke(None, config=config)
-    else:
-        await graph.ainvoke(initial_state(incident), config=config)
+        if snapshot.values:
+            if snapshot.interrupts or not snapshot.next:
+                return snapshot
+            # 进程被杀后恢复:输入为 None,从最近 checkpoint 继续
+            await graph.ainvoke(None, config=config)
+        else:
+            await graph.ainvoke(
+                initial_state(incident, require_approval=require_approval), config=config
+            )
 
-    return await graph.aget_state(config)
+        return await graph.aget_state(config)
 
 
 async def submit_resume(
@@ -80,15 +97,16 @@ async def submit_resume(
     node_delay_ms: int = 0,
 ) -> StateSnapshot:
     """Command(resume) 注入通道:审批结果从任意入口(API/Slack)回到图。"""
-    config = thread_config(incident_id, require_approval=True, node_delay_ms=node_delay_ms)
-    snapshot = await graph.aget_state(config)
-    if not snapshot.values:
-        raise GraphNotStarted(str(incident_id))
-    if not snapshot.interrupts:
-        raise NoPendingInterrupt(str(incident_id))
+    async with _thread_lock(incident_id):
+        config = thread_config(incident_id, node_delay_ms=node_delay_ms)
+        snapshot = await graph.aget_state(config)
+        if not snapshot.values:
+            raise GraphNotStarted(str(incident_id))
+        if not snapshot.interrupts:
+            raise NoPendingInterrupt(str(incident_id))
 
-    await graph.ainvoke(Command(resume=decision), config=config)
-    return await graph.aget_state(config)
+        await graph.ainvoke(Command(resume=decision), config=config)
+        return await graph.aget_state(config)
 
 
 def state_summary(incident_id: UUID | str, snapshot: StateSnapshot) -> dict[str, Any]:

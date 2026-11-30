@@ -5,6 +5,8 @@
 - Windows 上 psycopg 异步驱动要求 Selector 事件循环,见 src/server.py 与 tests/conftest.py。
 """
 
+import re
+
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
@@ -12,9 +14,13 @@ from psycopg_pool import AsyncConnectionPool
 
 from src.settings import get_settings
 
+_SCHEMA_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+
 
 def _connect_kwargs(schema: str) -> dict:
     """让连接上的未限定表名都解析到 checkpoint schema。"""
+    if not _SCHEMA_NAME.match(schema):
+        raise ValueError(f"非法 checkpoint schema: {schema!r}")
     return {
         "autocommit": True,
         "prepare_threshold": 0,

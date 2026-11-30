@@ -10,7 +10,7 @@ from sqlalchemy import select
 from src.db.models import AuditLog, Incident
 from src.db.session import SessionFactory
 from src.graph.build import build_incident_graph
-from src.graph.checkpointer import close_checkpointer, open_checkpointer
+from src.graph.checkpointer import _connect_kwargs, close_checkpointer, open_checkpointer
 from src.graph.runner import advance, submit_resume, thread_config
 
 
@@ -178,3 +178,63 @@ async def test_cancelled_run_resumes_from_checkpoint(
 
     events = [row["node"] for row in await _node_events(incident_id)]
     assert events == ["triage", "investigate", "approval_gate", "finalize"]
+
+
+async def test_concurrent_analyze_executes_nodes_once(
+    client: AsyncClient, created_incidents: list
+) -> None:
+    """同一事故并发 analyze:进程内按 thread 串行,节点只执行一次。"""
+    incident_id = await _create_incident(client, created_incidents, "W2 并发")
+
+    responses = await asyncio.gather(
+        client.post(f"/api/v1/incidents/{incident_id}/analyze"),
+        client.post(f"/api/v1/incidents/{incident_id}/analyze"),
+    )
+    assert [resp.status_code for resp in responses] == [200, 200]
+    assert all(resp.json()["completed"] for resp in responses)
+
+    events = [row["node"] for row in await _node_events(incident_id)]
+    assert events == ["triage", "investigate", "approval_gate", "finalize"]
+
+
+async def test_crashed_run_keeps_approval_requirement(
+    client: AsyncClient, created_incidents: list
+) -> None:
+    """审批要求随状态持久化:重启续跑时无需再传 require_approval 也会进入闸门。"""
+    incident_id = await _create_incident(client, created_incidents, "W2 重启保留审批")
+    incident = await _load(incident_id)
+
+    saver = await open_checkpointer()
+    graph = build_incident_graph(saver)
+    task = asyncio.create_task(advance(graph, incident, require_approval=True, node_delay_ms=3000))
+    await asyncio.sleep(0.8)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = await graph.aget_state(thread_config(incident_id))
+    assert list(snapshot.next) == ["investigate"]
+    await close_checkpointer(saver)
+
+    saver = await open_checkpointer()
+    graph = build_incident_graph(saver)
+    try:
+        resumed = await advance(graph, incident)
+        assert resumed.interrupts
+        assert list(resumed.next) == ["approval_gate"]
+
+        final = await submit_resume(
+            graph,
+            incident_id,
+            {"decision": "approve", "approver": "restart"},
+        )
+        assert not final.next
+    finally:
+        await close_checkpointer(saver)
+
+    nodes = [row["node"] for row in await _node_events(incident_id)]
+    assert nodes == ["triage", "investigate", "approval_gate", "finalize"]
+
+
+def test_invalid_checkpoint_schema_rejected() -> None:
+    with pytest.raises(ValueError):
+        _connect_kwargs("public; DROP SCHEMA public CASCADE")

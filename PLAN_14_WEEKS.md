@@ -268,13 +268,14 @@
 | checkpoint 持久化 | `langgraph-checkpoint-postgres` 3.2.1,独立 schema `langgraph`;连接池仅应用角色 DML,建表由 bootstrap 用 owner 完成 | src/graph/checkpointer.py、src/db/migrations/versions/0002_langgraph_schema.py |
 | thread_id = incident_id | 统一 `thread_config()`,启动/续跑/查状态都按事故 id 定位 checkpoint | src/graph/runner.py |
 | 按 thread_id 恢复 | 有 checkpoint 且未完成时 `ainvoke(None)` 续跑;已完成/等待审批幂等返回,不重复执行节点 | src/graph/runner.py |
-| `Command(resume)` 通道 | approval_gate 内 `interrupt()`,经 `POST /resume` 回注;演示开关 `require_approval` | src/graph/nodes.py、src/api/routes/runs.py |
+| `Command(resume)` 通道 | approval_gate 内 `interrupt()`;审批要求写入 `pending_approval` 随 checkpoint 持久化,重启续跑仍会进入闸门;经 `POST /resume` 回注 | src/graph/nodes.py、src/api/routes/runs.py |
+| 并发约束 | 同一 thread_id 的启动/续跑在进程内串行,两个并发 analyze 只执行一遍节点 | src/graph/runner.py |
 | 控制面接口 | `POST /incidents/{id}/analyze`、`POST /incidents/{id}/resume`、`GET /incidents/{id}/state` | src/api/routes/runs.py |
 | 验收工具 | CLI `run / resume / state`,支持 `--delay-ms` 定位 kill 时机 | src/graph/cli.py |
 
 验收证据:
 
-- `pytest`:15 passed(新增 5 个用例:全节点各执行一次且幂等、HTTP 中断→恢复、无中断 resume 返回 409、新连接池恢复不重做节点、任务取消后续跑);
+- `pytest`:18 passed(新增 8 个用例:全节点各执行一次且幂等、HTTP 中断→恢复、无中断 resume 返回 409、新连接池恢复不重做节点、任务取消后续跑、并发 analyze 只执行一次、重启后续跑仍保留审批要求、非法 checkpoint schema 拒绝);
 - 真实 kill 演练:事故 `7c9b89ee…` 在 investigate 执行中强杀进程,审计仅 `triage`;新进程执行 `run` 续跑至 `resolved`,四节点各执行 **1 次**;
 - 服务重启后 `GET /state` 仍返回 `completed=true / phase=resolved`(状态全部来自 PG checkpoint,未驻留内存);
 - HTTP 链路:`analyze?require_approval=true` → `interrupted=true, next=[approval_gate]`;`resume` 后 `completed=true`,审计中 `approval_gate` 记录 `approver=oncall`。
@@ -285,4 +286,5 @@
 2. Windows 下 `--reload` 不可用(重载子进程会丢 loop 设置),`scripts\dev.ps1 -Task dev` 改为 `python -m src.server`;Linux 的 `make run` 仍保留 reload;
 3. 计划原文写"单节点 stub",实际做成四节点线性骨架——否则无法验证"不重做已完成节点";节点逻辑仍全部为占位,不含 LLM;
 4. 审批闸门目前是演示开关,W7 会替换为 approve / reject / edit 三路真实 HITL;
-5. checkpoint 表与业务表同库不同 schema(`langgraph`),应用角色无 DDL 权限,与 README 设计一致。
+5. checkpoint 表与业务表同库不同 schema(`langgraph`),应用角色无 DDL 权限,与 README 设计一致;
+6. 并发串行目前只在单进程内生效;服务与 CLI 同时操作同一事故仍需上层去重,W10 引入 idempotency_key 后补齐。

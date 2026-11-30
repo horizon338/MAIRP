@@ -4,6 +4,7 @@ import asyncio
 
 from src.graph.build import build_incident_graph
 from src.graph.checkpointer import AsyncPostgresSaver, close_checkpointer, open_checkpointer
+from src.graph.runner import clear_thread_locks
 
 _saver: AsyncPostgresSaver | None = None
 _graph = None
@@ -24,8 +25,10 @@ async def get_graph():
 
 
 async def dispose_graph() -> None:
-    global _saver, _graph
+    global _saver, _graph, _lock
     if _saver is not None:
         await close_checkpointer(_saver)
     _saver = None
     _graph = None
+    _lock = None
+    clear_thread_locks()
