@@ -33,8 +33,7 @@ def live_server() -> str:
         [
             sys.executable,
             "-m",
-            "uvicorn",
-            "src.api.main:app",
+            "src.server",
             "--host",
             "127.0.0.1",
             "--port",

@@ -25,6 +25,8 @@ jobs:
     env:
       MAIRP_DATABASE_URL: postgresql+asyncpg://mairp_app:mairp_app@localhost:5433/mairp
       MAIRP_ADMIN_DATABASE_URL: postgresql+asyncpg://mairp:mairp@localhost:5433/mairp
+      MAIRP_CHECKPOINT_DATABASE_URL: postgresql://mairp_app:mairp_app@localhost:5433/mairp
+      MAIRP_CHECKPOINT_ADMIN_DATABASE_URL: postgresql://mairp:mairp@localhost:5433/mairp
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

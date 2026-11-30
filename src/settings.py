@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     app_db_user: str = "mairp_app"
     app_db_password: str = "mairp_app"
 
+    # LangGraph checkpoint(psycopg 驱动,需与 SQLAlchemy 的 +asyncpg 串区分)
+    checkpoint_database_url: str = "postgresql://mairp_app:mairp_app@localhost:5433/mairp"
+    checkpoint_admin_database_url: str = "postgresql://mairp:mairp@localhost:5433/mairp"
+    checkpoint_schema: str = "langgraph"
+
     sse_heartbeat_sec: float = 15.0
 
 

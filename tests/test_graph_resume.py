@@ -1,0 +1,180 @@
+"""W2 验收:checkpoint 持久化、kill 后续跑、Command(resume) 注入。"""
+
+import asyncio
+from uuid import UUID
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+
+from src.db.models import AuditLog, Incident
+from src.db.session import SessionFactory
+from src.graph.build import build_incident_graph
+from src.graph.checkpointer import close_checkpointer, open_checkpointer
+from src.graph.runner import advance, submit_resume, thread_config
+
+
+async def _node_events(incident_id: str) -> list[dict]:
+    async with SessionFactory() as session:
+        details = (
+            await session.execute(
+                select(AuditLog.detail)
+                .where(
+                    AuditLog.incident_id == UUID(incident_id),
+                    AuditLog.event_type == "graph.node.completed",
+                )
+                .order_by(AuditLog.id)
+            )
+        ).scalars()
+        return list(details)
+
+
+async def _create_incident(client: AsyncClient, created: list, title: str = "W2 编排用例") -> str:
+    resp = await client.post("/api/v1/incidents", json={"title": title, "severity": 2})
+    assert resp.status_code == 201
+    incident_id = resp.json()["id"]
+    created.append(incident_id)
+    return incident_id
+
+
+async def _load(incident_id: str) -> Incident:
+    async with SessionFactory() as session:
+        incident = await session.get(Incident, UUID(incident_id))
+    assert incident is not None
+    return incident
+
+
+async def test_analyze_runs_all_nodes_once(client: AsyncClient, created_incidents: list) -> None:
+    incident_id = await _create_incident(client, created_incidents)
+
+    run = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
+    assert run.status_code == 200
+    body = run.json()
+    assert body["completed"] is True
+    assert body["phase"] == "resolved"
+    assert body["rounds"] == 3
+    assert body["next"] == []
+
+    events = [row["node"] for row in await _node_events(incident_id)]
+    assert events == ["triage", "investigate", "approval_gate", "finalize"]
+
+    # 幂等:已完成的事故再次 analyze 不重复执行节点
+    again = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
+    assert again.status_code == 200
+    assert again.json()["completed"] is True
+    assert [row["node"] for row in await _node_events(incident_id)] == events
+
+
+async def test_interrupt_then_resume_via_api(client: AsyncClient, created_incidents: list) -> None:
+    incident_id = await _create_incident(client, created_incidents, "W2 审批闸门")
+
+    run = await client.post(
+        f"/api/v1/incidents/{incident_id}/analyze", params={"require_approval": True}
+    )
+    assert run.status_code == 200
+    body = run.json()
+    assert body["interrupted"] is True
+    assert body["completed"] is False
+    assert body["next"] == ["approval_gate"]
+    assert body["pending_request"]["type"] == "approval_request"
+
+    state = await client.get(f"/api/v1/incidents/{incident_id}/state")
+    assert state.json()["interrupted"] is True
+
+    resumed = await client.post(
+        f"/api/v1/incidents/{incident_id}/resume",
+        json={"decision": "approve", "approver": "tester"},
+    )
+    assert resumed.status_code == 200
+    resumed_body = resumed.json()
+    assert resumed_body["completed"] is True
+    assert resumed_body["phase"] == "resolved"
+
+    details = await _node_events(incident_id)
+    nodes = [row["node"] for row in details]
+    assert nodes == ["triage", "investigate", "approval_gate", "finalize"]
+    gate = next(row for row in details if row["node"] == "approval_gate")
+    assert gate["decision"]["decision"] == "approve"
+    assert gate["decision"]["approver"] == "tester"
+
+
+async def test_resume_without_interrupt_returns_conflict(
+    client: AsyncClient, created_incidents: list
+) -> None:
+    incident_id = await _create_incident(client, created_incidents, "W2 无中断")
+
+    resp = await client.post(
+        f"/api/v1/incidents/{incident_id}/resume", json={"decision": "approve"}
+    )
+    assert resp.status_code == 409
+
+    await client.post(f"/api/v1/incidents/{incident_id}/analyze")
+    resp = await client.post(
+        f"/api/v1/incidents/{incident_id}/resume", json={"decision": "approve"}
+    )
+    assert resp.status_code == 409
+
+
+async def test_resume_with_new_checkpointer_does_not_redo_nodes(
+    client: AsyncClient, created_incidents: list
+) -> None:
+    """模拟进程重启:新连接池按同一 thread_id 恢复,已完成节点不再执行。"""
+    incident_id = await _create_incident(client, created_incidents, "W2 重启恢复")
+    incident = await _load(incident_id)
+
+    saver = await open_checkpointer()
+    try:
+        snapshot = await advance(build_incident_graph(saver), incident, require_approval=True)
+        assert snapshot.interrupts
+    finally:
+        await close_checkpointer(saver)
+
+    before = [row["node"] for row in await _node_events(incident_id)]
+    assert before == ["triage", "investigate"]
+
+    saver = await open_checkpointer()
+    try:
+        snapshot = await submit_resume(
+            build_incident_graph(saver), incident_id, {"decision": "approve", "approver": "restart"}
+        )
+        assert not snapshot.next
+        assert snapshot.values["phase"] == "resolved"
+    finally:
+        await close_checkpointer(saver)
+
+    after = [row["node"] for row in await _node_events(incident_id)]
+    assert after.count("triage") == 1
+    assert after.count("investigate") == 1
+    assert after.count("approval_gate") == 1
+    assert after.count("finalize") == 1
+
+
+async def test_cancelled_run_resumes_from_checkpoint(
+    client: AsyncClient, created_incidents: list
+) -> None:
+    """模拟节点执行中被 kill:取消任务后由新连接池续跑,不重做已完成节点。"""
+    incident_id = await _create_incident(client, created_incidents, "W2 kill 续跑")
+    incident = await _load(incident_id)
+
+    saver = await open_checkpointer()
+    graph = build_incident_graph(saver)
+    task = asyncio.create_task(advance(graph, incident, node_delay_ms=3000))
+    await asyncio.sleep(0.8)  # triage 已完成,investigate 正在执行
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = await graph.aget_state(thread_config(incident_id))
+    assert list(snapshot.next) == ["investigate"]
+    assert [row["node"] for row in await _node_events(incident_id)] == ["triage"]
+    await close_checkpointer(saver)
+
+    saver = await open_checkpointer()
+    try:
+        resumed = await advance(build_incident_graph(saver), incident)
+        assert not resumed.next
+        assert resumed.values["phase"] == "resolved"
+    finally:
+        await close_checkpointer(saver)
+
+    events = [row["node"] for row in await _node_events(incident_id)]
+    assert events == ["triage", "investigate", "approval_gate", "finalize"]

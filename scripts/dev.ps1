@@ -9,8 +9,13 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 
 function Invoke-Step([string]$Name, [scriptblock]$Action) {
     Write-Host "==> $Name" -ForegroundColor Cyan
-    & $Action
-    if ($LASTEXITCODE -ne 0) { throw "step failed: $Name (exit $LASTEXITCODE)" }
+    # 原生命令写 stderr 时,PowerShell 5 + ErrorActionPreference=Stop 会误判为异常
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $Action 2>&1 | ForEach-Object { Write-Host $_ }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    if ($code -ne 0) { throw "step failed: $Name (exit $code)" }
 }
 
 function Wait-Db {
@@ -52,6 +57,6 @@ switch ($Task) {
         Wait-Db
         Invoke-Migrate
         Invoke-Bootstrap
-        Invoke-Step "uvicorn" { uv run uvicorn src.api.main:app --reload --port 8000 }
+        Invoke-Step "uvicorn" { uv run python -m src.server --port 8000 }
     }
 }

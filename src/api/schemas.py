@@ -26,3 +26,23 @@ class IncidentRead(BaseModel):
     slack_channel: str | None
     created_at: datetime
     resolved_at: datetime | None
+
+
+class RunState(BaseModel):
+    """编排图在某个 thread_id 上的可观测状态。"""
+
+    incident_id: UUID
+    phase: str
+    rounds: int
+    summary: str
+    next: list[str] = Field(description="下一步待执行节点;为空表示已结束或等待审批")
+    interrupted: bool
+    completed: bool
+    pending_request: dict[str, Any] | None = None
+
+
+class ResumeRequest(BaseModel):
+    decision: str = Field(description="approve / reject / 其它自定义决策")
+    approver: str | None = None
+    comment: str | None = None
+    edited: dict[str, Any] | None = None

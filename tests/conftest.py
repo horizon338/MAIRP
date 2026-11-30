@@ -1,14 +1,27 @@
 """测试公共夹具:直连 ASGI 应用(需先 alembic upgrade + 应用角色初始化)。"""
 
+import asyncio
+import sys
 from collections.abc import AsyncIterator
 
-import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+# psycopg 异步驱动在 Windows 上不支持 ProactorEventLoop,必须先于 pytest-asyncio 建循环切换
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-from src.api.main import app
-from src.db.models import Incident
-from src.db.session import SessionFactory
+import pytest  # noqa: E402
+from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy import delete, text  # noqa: E402
+
+from src.api.main import app  # noqa: E402
+from src.db.models import Incident  # noqa: E402
+from src.db.session import SessionFactory  # noqa: E402
+from src.graph.runtime import dispose_graph  # noqa: E402
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def _dispose_graph_pool() -> AsyncIterator[None]:
+    yield
+    await dispose_graph()
 
 
 @pytest.fixture
@@ -26,4 +39,9 @@ async def created_incidents() -> AsyncIterator[list]:
     if ids:
         async with SessionFactory() as session:
             await session.execute(delete(Incident).where(Incident.id.in_(ids)))
+            for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+                await session.execute(
+                    text(f"DELETE FROM langgraph.{table} WHERE thread_id = ANY(:ids)"),
+                    {"ids": [str(i) for i in ids]},
+                )
             await session.commit()

@@ -258,3 +258,31 @@
 2. Windows 无 make,提供 `scripts\dev.ps1` 覆盖 make 的 dev/test/lint/migrate/down 目标;
 3. 迁移中已启用 `vector` 扩展(pgvector 镜像自带),向量表与检索在 W6 落地;
 4. CI 工作流已就绪但尚未在 GitHub 上真实触发,本地按同一组命令(ruff + alembic + bootstrap + pytest)验证通过。
+
+### W2 编排骨架与 checkpoint(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| IncidentState | 按 README §4.2 全字段定义(facts / hypotheses / proposed_actions / pending_approval / comms / summary / rounds) | src/graph/state.py |
+| 编排骨架 | 线性图 triage → investigate → approval_gate → finalize,节点内仅占位逻辑;每节点完成写 `graph.node.completed` 审计 | src/graph/build.py、src/graph/nodes.py |
+| checkpoint 持久化 | `langgraph-checkpoint-postgres` 3.2.1,独立 schema `langgraph`;连接池仅应用角色 DML,建表由 bootstrap 用 owner 完成 | src/graph/checkpointer.py、src/db/migrations/versions/0002_langgraph_schema.py |
+| thread_id = incident_id | 统一 `thread_config()`,启动/续跑/查状态都按事故 id 定位 checkpoint | src/graph/runner.py |
+| 按 thread_id 恢复 | 有 checkpoint 且未完成时 `ainvoke(None)` 续跑;已完成/等待审批幂等返回,不重复执行节点 | src/graph/runner.py |
+| `Command(resume)` 通道 | approval_gate 内 `interrupt()`,经 `POST /resume` 回注;演示开关 `require_approval` | src/graph/nodes.py、src/api/routes/runs.py |
+| 控制面接口 | `POST /incidents/{id}/analyze`、`POST /incidents/{id}/resume`、`GET /incidents/{id}/state` | src/api/routes/runs.py |
+| 验收工具 | CLI `run / resume / state`,支持 `--delay-ms` 定位 kill 时机 | src/graph/cli.py |
+
+验收证据:
+
+- `pytest`:15 passed(新增 5 个用例:全节点各执行一次且幂等、HTTP 中断→恢复、无中断 resume 返回 409、新连接池恢复不重做节点、任务取消后续跑);
+- 真实 kill 演练:事故 `7c9b89ee…` 在 investigate 执行中强杀进程,审计仅 `triage`;新进程执行 `run` 续跑至 `resolved`,四节点各执行 **1 次**;
+- 服务重启后 `GET /state` 仍返回 `completed=true / phase=resolved`(状态全部来自 PG checkpoint,未驻留内存);
+- HTTP 链路:`analyze?require_approval=true` → `interrupted=true, next=[approval_gate]`;`resume` 后 `completed=true`,审计中 `approval_gate` 记录 `approver=oncall`。
+
+偏差与说明:
+
+1. **Windows 事件循环**:psycopg 异步驱动不支持默认的 ProactorEventLoop,而 uvicorn 0.36+ 用固定 loop 工厂、不再读取事件循环策略;因此 `src/server.py` 通过 `loop="src.server:selector_loop_factory"` 强制 Selector,tests / bootstrap / CLI 也显式切换。Linux 与 CI 不受影响;
+2. Windows 下 `--reload` 不可用(重载子进程会丢 loop 设置),`scripts\dev.ps1 -Task dev` 改为 `python -m src.server`;Linux 的 `make run` 仍保留 reload;
+3. 计划原文写"单节点 stub",实际做成四节点线性骨架——否则无法验证"不重做已完成节点";节点逻辑仍全部为占位,不含 LLM;
+4. 审批闸门目前是演示开关,W7 会替换为 approve / reject / edit 三路真实 HITL;
+5. checkpoint 表与业务表同库不同 schema(`langgraph`),应用角色无 DDL 权限,与 README 设计一致。
