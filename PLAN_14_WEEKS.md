@@ -365,4 +365,52 @@
 - **测试隔离**:`tests/conftest.py` 强制 `MAIRP_LLM_MODE=off`,即使本地 `.env` 配置了远程模型,CI/单测也不会出网;
 - **待办**:W4 以 `deepseek-chat` 为基线模型;智谱/硅基充值后可作为第二供应商做对比,切换只需改 `MAIRP_LLM_PROVIDER` 与 `MAIRP_LLM_MODEL`。
 
+### W4 测评引擎 v1(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| 用例格式定义 | `EvalCaseSpec`:slug / name / title / severity / scenario / services / golden_key_findings / golden_severity / golden_components / max_wall_clock_sec;id 用 uuid5(slug) 派生,跨环境稳定 | src/eval/cases.py |
+| 10 个回放用例 | 6 个 `db_pool_exhausted` 变体 + 4 个 `traffic_surge` 变体,覆盖服务子集、定级、关键发现中英/不同措辞;版本号 `EVAL_CASE_VERSION=1` | 同上 |
+| 指标计算 | 任务成功率、关键发现覆盖率(子串命中 facts/hypotheses)、幻觉率(保留 facts 越界引用 + 被拒 claim)、MTTA(事故创建→首个 triage 节点完成,审计时间戳)、token 成本(汇总 `llm.call.completed`) | src/eval/metrics.py |
+| 执行器 | 为每个用例创建 `source=eval` 事故 → `graph.advance` → 取最终 state + 审计 → 算指标 → 落库;顺序执行避免限流与线程锁竞争 | src/eval/runner.py |
+| 持久化 | 用例集运行前 upsert 进 `eval_cases`(版本化);运行结果写 `eval_runs`(agent_version / prompt_version / incident_id / metrics / verdict) | src/eval/store.py、src/db/migrations/versions/0003_eval_run_incident.py |
+| 基线报告 | 每用例明细 + 聚合(pass_rate / success_rate / 覆盖率 / 幻觉率 / MTTA / token),逐项标注是否达标 | src/eval/report.py |
+| CLI | `python -m src.eval --all` / `--case <slug>` / `--json` / `--report-only`(从 DB 读最新一轮不重跑) | src/eval/__main__.py |
+| 控制面接口 | `GET /eval/cases`、`POST /eval/run`、`GET /eval/runs`、`GET /eval/report` | src/api/routes/eval.py、src/api/main.py |
+
+验收证据:
+
+- `pytest`:**37 passed**(新增 7 个:指标覆盖率全/偏命中、幻觉率统计、判定阈值、MTTA 与 token 聚合、聚合摘要、用例列表与单用例回放落库、未知用例 400);`alembic check` 无模型/迁移漂移,ruff check + format 通过;
+- **真实 LLM 基线(DeepSeek,2026-12-02)**:`python -m src.eval --all` 跑 10 用例,triage + investigator 共 20 次调用全部 HTTP 200,无一次降级;结果落 `eval_runs`,汇总如下:
+
+| 指标 | 基线 | 目标 | 结论 |
+|---|---|---|---|
+| success_rate | 100.00% | ≥90% | OK |
+| max_hallucination_rate | 0.00% | ≤1% | OK |
+| avg_mtta_seconds | 3.15s | ≤60s | OK |
+| total_tokens | 17,839 | ≤100k | OK |
+| pass_rate | 50.00% | ≥90% | 未达标(见偏差 3) |
+| avg_key_finding_coverage | 41.67% | ≥95% | 未达标(见偏差 3) |
+
+- 逐用例:`case-001/003/005/006/008` pass,`case-002/004/007/009/010` 因关键发现未被子串匹配命中而 fail,但全部 `resolved` 且幻觉率为 0;
+- 证据链与审计完整:每用例 artifacts / facts / hypotheses 落库,`llm.call.completed` 记录 model=`deepseek-flash`、prompt 版本 `triage-v1` / `investigator-v1`。
+
+偏差与说明:
+
+1. **用例存储方式**:采用"代码定义版本化 + 运行前 upsert 进 DB"的混合方案,而非纯文件目录或纯 DB——用例集是可 review / 可回滚的代码事实(`EVAL_CASE_VERSION` 升版即重建),运行结果只追加写 `eval_runs`;
+2. **10 个用例基于现有 2 个 Mock 场景做变体**(服务子集、severity、关键发现措辞),而非 10 个独立故障场景。Mock 场景扩展留待 W8 接入更多真实回放;W4 全部为合成/Mock 用例,已用 `scenario` 字段显式标注,不与未来真实用例混算指标;
+3. **判定方式 W4 v1 只用规则判定**(golden 关键发现与 facts/hypotheses 做归一化子串匹配);LLM-as-judge 与 10% 人工抽审按计划留 W12 / W14。当前基线覆盖率偏保守——模型用自己的措辞描述发现,与手写 golden 的精确子串不一定命中,这是预期的起点,后续提升 Agent 质量 + 引入语义判定后重跑;
+4. **`agent_runs` 表仍未写入**:token 统计复用 `audit_log.llm.call.completed` 汇总,已满足 W4 成本计量;`agent_runs` 的激活记录留待 W5+ 动作执行链落地时一并接入;
+5. **`test_sse` 启动预算 30s → 60s,stderr 改落临时文件**:在当前偏慢环境下,干净的 W3 代码全量跑同样超时(已对照验证),属环境性抖动而非 W4 回归;放宽预算并避免 PIPE 缓冲死锁后稳定通过;
+6. **未达标项是基线而非失败**:pass_rate / 覆盖率的目标值是 14 周收口目标,W4 的职责是建立可复现的测量基线并证明测量链路(成功率、幻觉率、MTTA、token)工作正常——这四项已全部达标,且 10 用例零幻觉、全链路成功。
+
+审查优化(W4 自检):
+
+| 问题 | 修复 |
+|---|---|
+| `eval_runs` 无法回溯到具体事故 | 迁移 0003 增加 `incident_id` 列(FK,事故删除后置空) |
+| 测试中配置了远程模型会导致单测出网 | `tests/conftest.py` 已强制 `MAIRP_LLM_MODE=off`,新增 eval 集成测试同样跑规则模式 |
+| 基线报告把幻觉率目标显示为"≥"(语义相反) | 按指标方向(GE/LE)分别渲染,并标注 OK / 未达标 |
+
+
 

@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import UUID
 
@@ -29,6 +30,11 @@ def _free_port() -> int:
 def live_server() -> str:
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
+    # stderr 落临时文件而非 PIPE:避免子进程输出填满管道缓冲区导致启动死锁
+    err_file = tempfile.NamedTemporaryFile(prefix="mairp_sse_", suffix=".log", delete=False)
+    err_path = err_file.name
+    err_file.close()
+    err_handle = open(err_path, "w")
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -43,21 +49,31 @@ def live_server() -> str:
         ],
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=err_handle,
     )
+    err_handle.close()
     try:
-        deadline = time.monotonic() + 30
+        # 慢环境下子进程冷启动可能接近 30s,放宽到 60s 避免抖动
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                stderr = proc.stderr.read().decode(errors="ignore")
+                with open(err_path, encoding="ignore") as f:
+                    stderr = f.read()
                 raise RuntimeError(f"uvicorn 启动失败: {stderr}")
             try:
-                if httpx.get(f"{base}/healthz", timeout=1).status_code == 200:
+                if httpx.get(f"{base}/healthz", timeout=2).status_code == 200:
                     break
             except httpx.HTTPError:
                 time.sleep(0.2)
         else:
-            raise RuntimeError("uvicorn 30 秒内未就绪")
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            with open(err_path, encoding="ignore") as f:
+                stderr = f.read()
+            raise RuntimeError(f"uvicorn 60 秒内未就绪\nstderr:\n{stderr}")
         yield base
     finally:
         proc.terminate()
@@ -65,6 +81,10 @@ def live_server() -> str:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
 
 
 async def test_sse_stream_end_to_end(live_server: str) -> None:

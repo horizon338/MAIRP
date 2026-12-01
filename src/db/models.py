@@ -157,6 +157,9 @@ class EvalRun(Base):
     agent_version: Mapped[str | None] = mapped_column(String(64))
     prompt_version: Mapped[str | None] = mapped_column(String(64))
     policy_version: Mapped[str | None] = mapped_column(String(64))
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDPK, ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     metrics: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     verdict: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

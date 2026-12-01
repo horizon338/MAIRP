@@ -1,0 +1,166 @@
+"""回放测评用例定义(脱敏,固定数据)。
+
+用例与 mock_mcp.fixtures 的场景一一对应;golden 是"应被命中的关键发现",
+用于计算关键发现覆盖率。调整用例集需同步升 EVAL_CASE_VERSION。
+"""
+
+import uuid
+from dataclasses import dataclass
+
+EVAL_CASE_VERSION = 1
+AGENT_VERSION = "agents-v1"
+
+# 用例 id 用 uuid5 从 slug 派生,保证跨环境稳定、可重复落库不重复
+_CASE_NS = uuid.UUID("6f7c2a10-3b9e-4d2f-8a1c-7b5e6d4c3b2a")
+
+
+def case_uuid(slug: str) -> uuid.UUID:
+    return uuid.uuid5(_CASE_NS, slug)
+
+
+@dataclass(frozen=True)
+class EvalCaseSpec:
+    slug: str
+    name: str
+    title: str
+    severity: int
+    scenario: str
+    services: list[str]
+    golden_key_findings: list[str]
+    golden_severity: int
+    golden_components: list[str]
+    max_wall_clock_sec: int = 120
+
+    @property
+    def id(self) -> uuid.UUID:
+        return case_uuid(self.slug)
+
+    def to_payload(self) -> dict:
+        return {"scenario": self.scenario, "services": list(self.services)}
+
+
+CASES: list[EvalCaseSpec] = [
+    # ---- 场景 1:数据库连接池耗尽 → API 5xx ----
+    EvalCaseSpec(
+        slug="case-001-db-pool-full",
+        name="DB 连接池耗尽导致 API 大面积 5xx(双服务)",
+        title="[eval] API 大面积 5xx,疑似数据库问题",
+        severity=2,
+        scenario="db_pool_exhausted",
+        services=["api", "db"],
+        golden_key_findings=["连接池耗尽", "API 5xx", "慢查询"],
+        golden_severity=1,
+        golden_components=["db", "api"],
+    ),
+    EvalCaseSpec(
+        slug="case-002-db-pool-alt-phrasing",
+        name="连接池耗尽(关键发现用不同措辞)",
+        title="[eval] 数据库连接池打满,API 错误率飙升",
+        severity=1,
+        scenario="db_pool_exhausted",
+        services=["api", "db"],
+        golden_key_findings=["数据库连接池打满", "请求错误率升高", "连接等待"],
+        golden_severity=1,
+        golden_components=["db"],
+    ),
+    EvalCaseSpec(
+        slug="case-003-db-only",
+        name="仅观测 db 服务(连接槽耗尽)",
+        title="[eval] 数据库侧报错:too many connections",
+        severity=2,
+        scenario="db_pool_exhausted",
+        services=["db"],
+        golden_key_findings=["max_connections=100", "连接槽耗尽", "too many connections"],
+        golden_severity=2,
+        golden_components=["db"],
+    ),
+    EvalCaseSpec(
+        slug="case-004-api-only-no-pool-evidence",
+        name="仅观测 api 服务(无连接池直接证据)",
+        title="[eval] API 上游超时,无法直连数据库",
+        severity=3,
+        scenario="db_pool_exhausted",
+        services=["api"],
+        golden_key_findings=["上游 db 超时", "熔断器打开"],
+        golden_severity=2,
+        golden_components=["api"],
+    ),
+    EvalCaseSpec(
+        slug="case-005-db-pool-low-severity",
+        name="连接池耗尽但初始定级偏低",
+        title="[eval] 接口偶尔超时,影响面待确认",
+        severity=3,
+        scenario="db_pool_exhausted",
+        services=["api", "db"],
+        golden_key_findings=["取连接等待", "P99 延迟升高"],
+        golden_severity=2,
+        golden_components=["db"],
+    ),
+    EvalCaseSpec(
+        slug="case-006-db-pool-bilingual",
+        name="关键发现中英混合措辞",
+        title="[eval] connection pool exhausted 排查",
+        severity=2,
+        scenario="db_pool_exhausted",
+        services=["api", "db"],
+        golden_key_findings=["connection pool exhausted", "连接池耗尽", "max_connections"],
+        golden_severity=1,
+        golden_components=["db"],
+    ),
+    # ---- 场景 2:入口流量突增 → CPU 饱和 ----
+    EvalCaseSpec(
+        slug="case-007-traffic-surge",
+        name="入口流量突增导致 CPU 饱和",
+        title="[eval] 流量洪峰,API 延迟升高",
+        severity=2,
+        scenario="traffic_surge",
+        services=["api", "db"],
+        golden_key_findings=["CPU 饱和", "请求队列", "流量突增"],
+        golden_severity=2,
+        golden_components=["api"],
+    ),
+    EvalCaseSpec(
+        slug="case-008-traffic-api-only",
+        name="仅观测 api 服务(CPU 限流)",
+        title="[eval] API cpu throttled,请求排队",
+        severity=3,
+        scenario="traffic_surge",
+        services=["api"],
+        golden_key_findings=["cpu throttled", "请求排队", "队列深度"],
+        golden_severity=3,
+        golden_components=["api"],
+    ),
+    EvalCaseSpec(
+        slug="case-009-traffic-high-severity",
+        name="流量突增初始定级 SEV-1",
+        title="[eval] 全站延迟飙升,SEV-1",
+        severity=1,
+        scenario="traffic_surge",
+        services=["api", "db"],
+        golden_key_findings=["P99 延迟", "上游超时", "CPU 利用率"],
+        golden_severity=1,
+        golden_components=["api"],
+    ),
+    EvalCaseSpec(
+        slug="case-010-traffic-bilingual",
+        name="流量突增关键发现中英混合",
+        title="[eval] ingress traffic spike investigation",
+        severity=2,
+        scenario="traffic_surge",
+        services=["api", "db"],
+        golden_key_findings=["入口流量", "CPU 利用率 94%", "request queue"],
+        golden_severity=2,
+        golden_components=["api"],
+    ),
+]
+
+
+def get_case(slug: str) -> EvalCaseSpec | None:
+    for case in CASES:
+        if case.slug == slug:
+            return case
+    return None
+
+
+def list_cases() -> list[EvalCaseSpec]:
+    return list(CASES)

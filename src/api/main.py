@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import text
 
+from src.api.routes import eval as eval_routes
 from src.api.routes import incidents, runs, webhooks
 from src.db.session import engine
 from src.graph.runtime import dispose_graph, get_graph
@@ -23,6 +24,7 @@ app = FastAPI(title="MAIRP 控制面", version="0.2.0", lifespan=lifespan)
 app.include_router(incidents.router, prefix="/api/v1")
 app.include_router(runs.router, prefix="/api/v1")
 app.include_router(webhooks.router, prefix="/api/v1")
+app.include_router(eval_routes.router, prefix="/api/v1")
 
 
 @app.get("/healthz", tags=["ops"])

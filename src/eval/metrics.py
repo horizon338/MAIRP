@@ -1,0 +1,156 @@
+"""测评指标计算(W4 v1:规则判定;W12 引入 LLM-as-judge)。
+
+指标来自 README §4.3.2:
+  - 任务成功率:phase==resolved 的比例
+  - 关键发现覆盖率:golden.key_findings 被 facts/hypotheses 命中的比例
+  - 幻觉率:引用不存在证据的 claim 占比(已保留 facts 的越界引用 + 被拒 claim)
+  - MTTA:事故创建 → 首个 triage 节点完成(审计时间戳)
+  - token 成本:llm.call.completed 审计汇总
+"""
+
+import re
+from datetime import datetime
+from typing import Any
+
+from src.eval.cases import EvalCaseSpec
+
+_WS = re.compile(r"\s+")
+
+
+def _norm(text: str) -> str:
+    return _WS.sub("", (text or "").strip().lower())
+
+
+def _state_text_pool(state: dict[str, Any]) -> str:
+    parts: list[str] = [state.get("summary") or ""]
+    for fact in state.get("facts", []) or []:
+        parts.append(fact.get("claim") or "")
+    for hyp in state.get("hypotheses", []) or []:
+        parts.append(hyp.get("text") or hyp.get("claim") or "")
+    return _norm(" \n ".join(parts))
+
+
+def _first_node_ts(events: list[Any], node: str) -> datetime | None:
+    for event in events:
+        if event.event_type == "graph.node.completed":
+            detail = event.detail or {}
+            if detail.get("node") == node:
+                return event.ts
+    return None
+
+
+def compute_metrics(
+    state: dict[str, Any],
+    case: EvalCaseSpec,
+    incident_created_at: datetime | None,
+    audit_events: list[Any],
+    elapsed_seconds: float,
+) -> dict[str, Any]:
+    """计算单条用例的指标字典。"""
+    facts = state.get("facts", []) or []
+    hypotheses = state.get("hypotheses", []) or []
+    evidence = state.get("evidence", []) or []
+    triage = state.get("triage") or {}
+
+    # 任务成功:图跑完 + phase==resolved
+    resolved = state.get("phase") == "resolved" and not state.get("interrupted")
+    success = bool(resolved)
+
+    # 关键发现覆盖率
+    pool = _state_text_pool(state)
+    findings = case.golden_key_findings or []
+    hit = sum(1 for f in findings if f and _norm(f) in pool)
+    coverage = hit / len(findings) if findings else 1.0
+
+    # 幻觉率:保留 facts 中的越界证据引用 + 审计记录的被拒 claim
+    valid_ids = {e.get("evidence_id") for e in evidence}
+    invalid_in_facts = sum(
+        1 for fact in facts if any(eid not in valid_ids for eid in (fact.get("evidence_ids") or []))
+    )
+    rejected = sum(1 for e in audit_events if e.event_type == "evidence.claim.rejected")
+    total_claims = len(facts) + rejected
+    hallucination_rate = (invalid_in_facts + rejected) / total_claims if total_claims else 0.0
+
+    # MTTA:事故创建 → 首个 triage 节点完成;缺审计时退回整链路耗时
+    first_triage = _first_node_ts(audit_events, "triage")
+    if first_triage is not None and incident_created_at is not None:
+        mtta = max(0.0, (first_triage - incident_created_at).total_seconds())
+    else:
+        mtta = elapsed_seconds
+
+    # token 成本
+    tok_prompt = 0
+    tok_completion = 0
+    models: list[str] = []
+    prompt_versions: list[str] = []
+    for event in audit_events:
+        if event.event_type != "llm.call.completed":
+            continue
+        detail = event.detail or {}
+        tok_prompt += int(detail.get("prompt_tokens") or 0)
+        tok_completion += int(detail.get("completion_tokens") or 0)
+        if detail.get("model"):
+            models.append(str(detail["model"]))
+        if detail.get("prompt_version"):
+            prompt_versions.append(str(detail["prompt_version"]))
+
+    analyzer = triage.get("analyzer", "unknown")
+    model = triage.get("model") or (models[-1] if models else None)
+    prompt_version = triage.get("prompt_version") or (
+        prompt_versions[-1] if prompt_versions else None
+    )
+
+    within_budget = mtta <= case.max_wall_clock_sec
+
+    # W4 v1 判定规则:成功 + 覆盖率 ≥ 0.5 + 幻觉率 == 0
+    verdict = "pass" if success and coverage >= 0.5 and hallucination_rate == 0.0 else "fail"
+
+    return {
+        "success": success,
+        "resolved": resolved,
+        "phase": state.get("phase"),
+        "analyzer": analyzer,
+        "model": model,
+        "prompt_version": prompt_version,
+        "key_findings_total": len(findings),
+        "key_findings_hit": hit,
+        "key_finding_coverage": round(coverage, 4),
+        "hallucination_rate": round(hallucination_rate, 4),
+        "facts_count": len(facts),
+        "hypotheses_count": len(hypotheses),
+        "evidence_count": len(evidence),
+        "rejected_claims": rejected,
+        "invalid_evidence_refs": invalid_in_facts,
+        "mtta_seconds": round(mtta, 3),
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "within_budget": within_budget,
+        "token_prompt": tok_prompt,
+        "token_completion": tok_completion,
+        "token_total": tok_prompt + tok_completion,
+        "verdict": verdict,
+    }
+
+
+def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    """聚合多条 run 的指标,输出基线报告摘要。"""
+    if not run_metrics:
+        return {"runs": 0}
+    total = len(run_metrics)
+    success = sum(1 for m in run_metrics if m.get("success"))
+    passed = sum(1 for m in run_metrics if m.get("verdict") == "pass")
+    coverages = [m.get("key_finding_coverage", 0.0) for m in run_metrics]
+    hallu = [m.get("hallucination_rate", 0.0) for m in run_metrics]
+    mttas = [m.get("mtta_seconds", 0.0) for m in run_metrics]
+    return {
+        "runs": total,
+        "passes": passed,
+        "pass_rate": round(passed / total, 4),
+        "success_rate": round(success / total, 4),
+        "avg_key_finding_coverage": round(sum(coverages) / total, 4),
+        "min_key_finding_coverage": round(min(coverages), 4),
+        "max_hallucination_rate": round(max(hallu), 4),
+        "avg_mtta_seconds": round(sum(mttas) / total, 3),
+        "max_mtta_seconds": round(max(mttas), 3),
+        "total_tokens": sum(m.get("token_total", 0) for m in run_metrics),
+        "within_budget_count": sum(1 for m in run_metrics if m.get("within_budget")),
+    }
