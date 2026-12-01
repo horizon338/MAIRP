@@ -1,8 +1,12 @@
 """测试公共夹具:直连 ASGI 应用(需先 alembic upgrade + 应用角色初始化)。"""
 
 import asyncio
+import os
 import sys
 from collections.abc import AsyncIterator
+
+# 测试禁止访问远程模型:即使本地 .env 配置了 LLM,也强制走确定性规则
+os.environ["MAIRP_LLM_MODE"] = "off"
 
 # psycopg 异步驱动在 Windows 上不支持 ProactorEventLoop,必须先于 pytest-asyncio 建循环切换
 if sys.platform == "win32":

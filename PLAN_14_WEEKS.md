@@ -313,7 +313,7 @@
 偏差与说明:
 
 1. **MCP 传输方式**:Mock Server 用官方 SDK 的公共 `Client` 直接连接进程内 `MCPServer`(同进程完成握手与调用),依赖约束 `mcp>=2.3,<3`。Windows 下 psycopg 要求 Selector 事件循环,而 asyncio 子进程需要 Proactor,stdio 传输在本地不可用;W8 接入真实只读 MCP Server 时改用 streamable HTTP;
-2. **未接真实模型**:当前无模型凭证,Triage / Investigator 使用确定性规则分析器(`analyzer=rules-v1`),结构化输出契约不变;真实 LLM 与 prompt 版本管理待凭证到位后替换,W4 回放基线不受影响;
+2. **模型默认关闭**:默认 `MAIRP_LLM_MODE=off` 走确定性规则;远程适配层已就绪(硅基流动 / 智谱),凭证到位后切换并按 W4 的 LLM 基线重跑;
 3. **原始输出存储**:W3 未接对象存储,`content_ref` 记录 `mock://…` 回放 URI + sha256,可随时重放重算;W8 真实工具接入时替换为日志系统 / 对象存储引用;
 4. **状态扩展**:新增 `scenario` / `services` / `triage` / `evidence` 四个字段(README §4.2 之外),用于展示分诊结论与证据链;facts / hypotheses 结构保持 README 约定;节点读取新字段一律走 `.get`,升级前已存在的 W2 checkpoint 仍可续跑;
 5. **证据粒度**:Investigator 对每个疑似组件取最多 3 条日志事实,另加 1 条最慢 span 事实(跨服务取全局最慢),避免上下文膨胀(完整分层上下文与脱敏在 W6);
@@ -329,5 +329,40 @@
 | 节点 checkpoint 落盘前崩溃重跑会重复写证据 | 同一事故 `(source, sha256)` 复用已有 artifact,证据链保持幂等 |
 | 多服务链路只取最后一个服务的慢 span,证据与假设可能错位 | 跨服务取全局最慢 span,并同步记录对应 trace evidence_id |
 | webhook payload 的 scenario / services 类型异常会打挂图初始化 | 初始状态做类型归一化,非法值回落默认场景空服务 |
+
+### W3 补充:远程模型接入(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| 模型配置 | `llm_mode/provider/base_url/api_key/model/temperature/timeout/max_tokens`,支持硅基流动与智谱预设,`.env.example` 同步 | src/settings.py、.env.example |
+| OpenAI 兼容客户端 | httpx 调用 `/chat/completions`;JSON 提取兼容围栏与说明文字;429/5xx 重试一次;超时可配 | src/agents/llm.py |
+| Prompt 版本化 | `triage-v1` / `investigator-v1`;给模型的只有 evidence_id + 摘要,不传原始工具输出 | src/agents/prompts.py |
+| LLM 分诊 / 调查 | Triage / Investigator 优先走模型;模型输出做类型、服务白名单、证据引用收敛 | src/agents/triage.py、investigator.py |
+| 降级策略 | 调用/解析失败或没有可溯源事实 → 规则兜底并写 `llm.fallback`;配置缺失直接报错,避免静默跑规则 | 同上 |
+| 计量 | 每次成功调用写 `llm.call.completed`(model / prompt_version / prompt_tokens / completion_tokens) | 同上 |
+
+验收证据:
+
+- `pytest`:**30 passed**(新增 6 个:JSON 提取、配置解析与 provider 预设、Triage LLM 路径、伪造证据回退、调用失败回退、Investigator LLM 路径);
+- 真实联网调用尚未执行:密钥未提供,测试用 FakeLLM 覆盖全路径;`MAIRP_LLM_MODE=off` 时原有 24 个用例行为不变;
+- 切换到 LLM 后同一 API 返回 `analyzer=llm`,并记录 model / prompt_version / token 用量。
+
+偏差与说明:
+
+1. 硅基流动与智谱都走 OpenAI 兼容 `/chat/completions`,不接各自 SDK;不发送 `response_format`,靠提示词约束 + JSON 提取,兼容性优先;
+2. 模型只看到证据摘要,符合"原始输出不入上下文"原则;脱敏与 token 预算仍在 W6;
+3. 模型输出的严重等级限定 1–3,疑似组件限定在候选服务内,证据 id 必须属于本事故,不合法则降级;
+4. 真实模型的质量、幻觉率、MTTA 与 token 成本要等凭证到位后由 W4 测评给出,当前测试只证明接线与降级逻辑正确;
+5. 联网失败不阻塞事故(规则兜底 + 审计),但配置错误会显式失败,防止"以为在跑 LLM、实际在跑规则"导致基线失真。
+
+联网验证(2026-12-01):
+
+- **硅基流动**:密钥有效,`/v1/models` 返回 93 个模型;首次最小 JSON 调用成功(`DeepSeek-V4.1-Flash`,110 tokens);随后账户余额不足,事故级调用返回 HTTP 402,已切换为 DeepSeek 官方接口;
+- **智谱**:密钥有效,`/api/paas/v4/models` 返回 13 个模型;聊天接口(`glm-4.5-air` / `glm-5` / `glm-5.3-flash` 等)均返回 HTTP 429,提示余额不足或无可用资源包;
+- **DeepSeek**:密钥有效,`/v1/models` 返回 `deepseek-flash` 等模型;`deepseek-chat` 实际路由到 `deepseek-flash`;
+- **端到端成功**:事故 `e5863ace…` 全链路走真实模型,`analyze` 耗时 9.06s、`phase=resolved`、`analyzer=llm`、`model=deepseek-flash`、prompt 版本 `triage-v1` / `investigator-v1`;产出 8 facts / 2 hypotheses / 5 evidence,无效证据引用 0 条;tokens 388+358(triage)+574+728(investigator)=2048;
+- **端到端降级**:事故 `a74f8770…` 在硅基 402 时仍返回 200、`analyzer=rules-v1`,审计记录两条 `llm.fallback`(triage / investigator),证据链与节点流程完整;
+- **测试隔离**:`tests/conftest.py` 强制 `MAIRP_LLM_MODE=off`,即使本地 `.env` 配置了远程模型,CI/单测也不会出网;
+- **待办**:W4 以 `deepseek-chat` 为基线模型;智谱/硅基充值后可作为第二供应商做对比,切换只需改 `MAIRP_LLM_PROVIDER` 与 `MAIRP_LLM_MODEL`。
 
 

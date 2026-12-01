@@ -16,6 +16,20 @@ class Settings(BaseSettings):
     app_db_user: str = "mairp_app"
     app_db_password: str = "mairp_app"
 
+    # 远程模型(OpenAI 兼容):off 时全部走确定性规则,CI/单测不出网
+    llm_mode: str = "off"  # off / remote
+    llm_provider: str = "siliconflow"  # siliconflow / zhipu / 自定义(base_url)
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    # 按 provider 分开保存密钥,切换服务商不用改密钥
+    llm_siliconflow_api_key: str | None = None
+    llm_deepseek_api_key: str | None = None
+    llm_zhipu_api_key: str | None = None
+    llm_model: str | None = None
+    llm_temperature: float = 0.0
+    llm_timeout_sec: float = 60.0
+    llm_max_tokens: int = 2000
+
     # LangGraph checkpoint(psycopg 驱动,需与 SQLAlchemy 的 +asyncpg 串区分)
     checkpoint_database_url: str = "postgresql://mairp_app:mairp_app@localhost:5433/mairp"
     checkpoint_admin_database_url: str = "postgresql://mairp:mairp@localhost:5433/mairp"
