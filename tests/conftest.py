@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient  # noqa: E402
 from sqlalchemy import delete, text  # noqa: E402
 
 from src.api.main import app  # noqa: E402
-from src.db.models import Incident  # noqa: E402
+from src.db.models import Artifact, Incident  # noqa: E402
 from src.db.session import SessionFactory  # noqa: E402
 from src.graph.runtime import dispose_graph  # noqa: E402
 
@@ -38,6 +38,7 @@ async def created_incidents() -> AsyncIterator[list]:
     yield ids
     if ids:
         async with SessionFactory() as session:
+            await session.execute(delete(Artifact).where(Artifact.incident_id.in_(ids)))
             await session.execute(delete(Incident).where(Incident.id.in_(ids)))
             for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                 await session.execute(

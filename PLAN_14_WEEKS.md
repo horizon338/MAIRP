@@ -288,3 +288,46 @@
 4. 审批闸门目前是演示开关,W7 会替换为 approve / reject / edit 三路真实 HITL;
 5. checkpoint 表与业务表同库不同 schema(`langgraph`),应用角色无 DDL 权限,与 README 设计一致;
 6. 并发串行目前只在单进程内生效;服务与 CLI 同时操作同一事故仍需上层去重,W10 引入 idempotency_key 后补齐。
+
+### W3 只读侦查 Agent(Triage + Investigator)(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| Mock MCP Server | MCP 官方 SDK 2.3(`MCPServer` + 内存传输),只读工具 `query_metrics` / `search_logs` / `get_traces`;固定回放数据两个场景(`db_pool_exhausted` / `traffic_surge`) | src/tools/mock_mcp/server.py、fixtures.py |
+| 只读工具客户端 | 只读白名单校验、JSON 结果解析、保留 raw 原文用于 sha256 与重放 | src/tools/client.py |
+| Triage v1 | 拉取各服务指标 → 证据入库 → 结构化分诊(推荐等级 / 影响面 / 疑似组件 / 置信度 / evidence_ids),量化观测同时写成 facts | src/agents/triage.py |
+| Investigator v1 | 按疑似组件拉日志、按服务拉链路;claim 必挂 evidence_id;产出带 status / confidence 的假设 | src/agents/investigator.py |
+| 证据库最小实现 | artifacts 落库(sha256 + content_ref + 摘要),引用校验只认本事故真实证据,被拒 claim 写审计 | src/context/evidence_store.py |
+| 节点接入 | triage / investigate 换成真实 Agent,审批闸门与结案保留;节点完成仍写 `graph.node.completed` | src/graph/nodes.py、src/graph/build.py |
+| 可观测 | `GET /state` 返回 triage / facts / hypotheses / evidence;每次工具调用写 `tool.call.completed` 审计 | src/api/schemas.py、src/graph/runner.py |
+
+验收证据:
+
+- `pytest`:**24 passed**(6 个 W3 用例:只读工具白名单与回放数据、证据链端到端、非法 evidence 引用被拒、规则随回放信号变化、证据幂等、非法 payload 归一化);
+- 手工事故 `7ae49700…`(`db_pool_exhausted`):`analyze` 后 `phase=resolved`,分诊建议 SEV-1、疑似组件 `db`→`api`,产出 10 条 facts / 3 条 hypotheses / 5 条证据;
+- 证据全部落 PG:artifacts 5 行(2 metric + 2 log + 1 trace),审计 4 条节点事件 + 5 条工具调用事件;
+- 可溯源:用同一回放参数重新调用 `query_metrics(db)` 重算 sha256,与 artifacts 记录一致;
+- 引用校验:引用不存在证据、空引用、非法 UUID 的 claim 全部被拒,不进入 facts;
+- 幂等:再次 `analyze` 不重复产证据;同一 `(source, sha256)` 重放只保留一行 artifacts。
+
+偏差与说明:
+
+1. **MCP 传输方式**:Mock Server 用官方 SDK 的公共 `Client` 直接连接进程内 `MCPServer`(同进程完成握手与调用),依赖约束 `mcp>=2.3,<3`。Windows 下 psycopg 要求 Selector 事件循环,而 asyncio 子进程需要 Proactor,stdio 传输在本地不可用;W8 接入真实只读 MCP Server 时改用 streamable HTTP;
+2. **未接真实模型**:当前无模型凭证,Triage / Investigator 使用确定性规则分析器(`analyzer=rules-v1`),结构化输出契约不变;真实 LLM 与 prompt 版本管理待凭证到位后替换,W4 回放基线不受影响;
+3. **原始输出存储**:W3 未接对象存储,`content_ref` 记录 `mock://…` 回放 URI + sha256,可随时重放重算;W8 真实工具接入时替换为日志系统 / 对象存储引用;
+4. **状态扩展**:新增 `scenario` / `services` / `triage` / `evidence` 四个字段(README §4.2 之外),用于展示分诊结论与证据链;facts / hypotheses 结构保持 README 约定;节点读取新字段一律走 `.get`,升级前已存在的 W2 checkpoint 仍可续跑;
+5. **证据粒度**:Investigator 对每个疑似组件取最多 3 条日志事实,另加 1 条最慢 span 事实(跨服务取全局最慢),避免上下文膨胀(完整分层上下文与脱敏在 W6);
+6. **agent_runs 未写入**:Agent 激活记录与 token 统计留到 W4 测评引擎一并落地。
+
+审查优化(W3 自检):
+
+| 问题 | 修复 |
+|---|---|
+| 依赖 MCP SDK 私有模块 `mcp.client._memory`,升级易断 | 改用公共 `mcp.Client(server)`,并把依赖约束到 2.x |
+| 工具客户端异常退出时连接未关闭 | 封装层直接托管 `Client` 生命周期,`async with` 统一释放 |
+| W2 期间创建的 checkpoint 不含新字段,续跑会 KeyError | 节点读取 `facts` / `evidence` / `hypotheses` / `rounds` 全部改用 `.get` 默认值 |
+| 节点 checkpoint 落盘前崩溃重跑会重复写证据 | 同一事故 `(source, sha256)` 复用已有 artifact,证据链保持幂等 |
+| 多服务链路只取最后一个服务的慢 span,证据与假设可能错位 | 跨服务取全局最慢 span,并同步记录对应 trace evidence_id |
+| webhook payload 的 scenario / services 类型异常会打挂图初始化 | 初始状态做类型归一化,非法值回落默认场景空服务 |
+
+

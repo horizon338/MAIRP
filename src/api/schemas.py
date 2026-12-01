@@ -39,6 +39,11 @@ class RunState(BaseModel):
     interrupted: bool
     completed: bool
     pending_request: dict[str, Any] | None = None
+    # W3:分诊结论 + 可溯源证据链
+    triage: dict[str, Any] | None = None
+    facts: list[dict[str, Any]] = Field(default_factory=list)
+    hypotheses: list[dict[str, Any]] = Field(default_factory=list)
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ResumeRequest(BaseModel):

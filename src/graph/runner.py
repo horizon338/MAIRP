@@ -12,6 +12,7 @@ from langgraph.types import Command, StateSnapshot
 
 from src.db.models import Incident
 from src.graph.state import IncidentState
+from src.tools.mock_mcp.fixtures import DEFAULT_SCENARIO
 
 _thread_locks: dict[str, asyncio.Lock] = {}
 
@@ -49,6 +50,15 @@ def thread_config(incident_id: UUID | str, *, node_delay_ms: int = 0) -> dict[st
 
 
 def initial_state(incident: Incident, *, require_approval: bool = False) -> IncidentState:
+    payload = incident.payload or {}
+    raw_scenario = payload.get("scenario")
+    scenario = raw_scenario if isinstance(raw_scenario, str) and raw_scenario else DEFAULT_SCENARIO
+    raw_services = payload.get("services")
+    services = (
+        [item for item in raw_services if isinstance(item, str)]
+        if isinstance(raw_services, list)
+        else []
+    )
     return {
         "incident_id": str(incident.id),
         "severity": incident.severity,
@@ -61,6 +71,10 @@ def initial_state(incident: Incident, *, require_approval: bool = False) -> Inci
         "comms": [],
         "summary": f"事故《{incident.title}》。",
         "rounds": 0,
+        "scenario": scenario,
+        "services": list(services),
+        "triage": None,
+        "evidence": [],
     }
 
 
@@ -121,4 +135,8 @@ def state_summary(incident_id: UUID | str, snapshot: StateSnapshot) -> dict[str,
         "interrupted": bool(snapshot.interrupts),
         "completed": bool(values) and not snapshot.next,
         "pending_request": pending,
+        "triage": values.get("triage"),
+        "facts": values.get("facts", []),
+        "hypotheses": values.get("hypotheses", []),
+        "evidence": values.get("evidence", []),
     }

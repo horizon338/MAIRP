@@ -1,9 +1,10 @@
-"""图装配:W2 为线性骨架,后续周次替换为 Supervisor 路由。"""
+"""图装配:W3 仍为线性骨架(Triage → Investigator → 审批闸门 → 结案),
+Supervisor 路由在 W5 引入。"""
 
 from langgraph.graph import END, START, StateGraph
 
 from src.graph.checkpointer import AsyncPostgresSaver
-from src.graph.nodes import approval_gate, finalize_stub, investigate_stub, triage_stub
+from src.graph.nodes import approval_gate, finalize_node, investigate_node, triage_node
 from src.graph.state import IncidentState
 
 NODE_NAMES = ("triage", "investigate", "approval_gate", "finalize")
@@ -11,10 +12,10 @@ NODE_NAMES = ("triage", "investigate", "approval_gate", "finalize")
 
 def build_incident_graph(checkpointer: AsyncPostgresSaver):
     builder = StateGraph(IncidentState)
-    builder.add_node("triage", triage_stub)
-    builder.add_node("investigate", investigate_stub)
+    builder.add_node("triage", triage_node)
+    builder.add_node("investigate", investigate_node)
     builder.add_node("approval_gate", approval_gate)
-    builder.add_node("finalize", finalize_stub)
+    builder.add_node("finalize", finalize_node)
 
     builder.add_edge(START, "triage")
     builder.add_edge("triage", "investigate")
