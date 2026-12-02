@@ -1,26 +1,78 @@
-"""图装配:W3 仍为线性骨架(Triage → Investigator → 审批闸门 → 结案),
-Supervisor 路由在 W5 引入。"""
+"""图装配:W5 起为 Supervisor–Specialist 循环。
+
+拓扑:
+  START → triage → supervisor ⇄ {investigate | mitigator→approval_gate | comms}
+                            └→ finalize → END
+                            └→ escalate → END
+supervisor 的条件边消费 state.supervisor_next;specialist 完成后回 supervisor。
+"""
 
 from langgraph.graph import END, START, StateGraph
 
 from src.graph.checkpointer import AsyncPostgresSaver
-from src.graph.nodes import approval_gate, finalize_node, investigate_node, triage_node
+from src.graph.nodes import (
+    approval_gate,
+    comms_node,
+    escalate_node,
+    finalize_node,
+    investigate_node,
+    mitigator_node,
+    supervisor_node,
+    triage_node,
+)
 from src.graph.state import IncidentState
 
-NODE_NAMES = ("triage", "investigate", "approval_gate", "finalize")
+NODE_NAMES = (
+    "triage",
+    "supervisor",
+    "investigate",
+    "mitigator",
+    "approval_gate",
+    "comms",
+    "finalize",
+    "escalate",
+)
+
+_NODES = {
+    "triage": triage_node,
+    "supervisor": supervisor_node,
+    "investigate": investigate_node,
+    "mitigator": mitigator_node,
+    "approval_gate": approval_gate,
+    "comms": comms_node,
+    "finalize": finalize_node,
+    "escalate": escalate_node,
+}
+
+# supervisor 路由目标 → 图节点名的映射(next 非法时保守收敛)
+_ROUTE_MAP = {
+    "investigate": "investigate",
+    "mitigator": "mitigator",
+    "comms": "comms",
+    "finalize": "finalize",
+    "escalate": "escalate",
+}
+
+
+def _supervisor_route(state: IncidentState) -> str:
+    return _ROUTE_MAP.get(state.get("supervisor_next"), "finalize")
 
 
 def build_incident_graph(checkpointer: AsyncPostgresSaver):
     builder = StateGraph(IncidentState)
-    builder.add_node("triage", triage_node)
-    builder.add_node("investigate", investigate_node)
-    builder.add_node("approval_gate", approval_gate)
-    builder.add_node("finalize", finalize_node)
+    for name in NODE_NAMES:
+        builder.add_node(name, _NODES[name])
 
     builder.add_edge(START, "triage")
-    builder.add_edge("triage", "investigate")
-    builder.add_edge("investigate", "approval_gate")
-    builder.add_edge("approval_gate", "finalize")
+    builder.add_edge("triage", "supervisor")
+
+    builder.add_conditional_edges("supervisor", _supervisor_route, _ROUTE_MAP)
+
+    builder.add_edge("investigate", "supervisor")
+    builder.add_edge("mitigator", "approval_gate")
+    builder.add_edge("approval_gate", "supervisor")
+    builder.add_edge("comms", "supervisor")
     builder.add_edge("finalize", END)
+    builder.add_edge("escalate", END)
 
     return builder.compile(checkpointer=checkpointer)

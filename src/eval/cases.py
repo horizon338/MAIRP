@@ -5,14 +5,23 @@
 """
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from src.agents.prompts import INVESTIGATOR_PROMPT_VERSION, TRIAGE_PROMPT_VERSION
+from src.agents.prompts import (
+    COMMS_PROMPT_VERSION,
+    INVESTIGATOR_PROMPT_VERSION,
+    MITIGATOR_PROMPT_VERSION,
+    SUPERVISOR_PROMPT_VERSION,
+    TRIAGE_PROMPT_VERSION,
+)
 
-EVAL_CASE_VERSION = 1
+EVAL_CASE_VERSION = 2
 # Agent 版本由提示词版本派生:任一提示词升版都会改变它,
 # 否则 eval_runs 里两轮不同 Agent 的基线在库里长得一模一样,无法区分。
-AGENT_VERSION = f"agents-v1+{TRIAGE_PROMPT_VERSION}+{INVESTIGATOR_PROMPT_VERSION}"
+AGENT_VERSION = (
+    f"agents-v1+{TRIAGE_PROMPT_VERSION}+{INVESTIGATOR_PROMPT_VERSION}"
+    f"+{SUPERVISOR_PROMPT_VERSION}+{MITIGATOR_PROMPT_VERSION}+{COMMS_PROMPT_VERSION}"
+)
 
 # 用例 id 用 uuid5 从 slug 派生,保证跨环境稳定、可重复落库不重复
 _CASE_NS = uuid.UUID("6f7c2a10-3b9e-4d2f-8a1c-7b5e6d4c3b2a")
@@ -34,6 +43,8 @@ class EvalCaseSpec:
     golden_severity: int
     golden_components: list[str]
     max_wall_clock_sec: int = 120
+    # W5:期望止损提案工具名,用于计算 proposal_coverage / misproposal_count
+    golden_actions: list[str] = field(default_factory=list)
 
     @property
     def id(self) -> uuid.UUID:
@@ -55,6 +66,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["连接池耗尽", "API 5xx", "慢查询"],
         golden_severity=1,
         golden_components=["db", "api"],
+        golden_actions=["scale_db_pool"],
     ),
     EvalCaseSpec(
         slug="case-002-db-pool-alt-phrasing",
@@ -66,6 +78,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["数据库连接池打满", "请求错误率升高", "连接等待"],
         golden_severity=1,
         golden_components=["db"],
+        golden_actions=["scale_db_pool"],
     ),
     EvalCaseSpec(
         slug="case-003-db-only",
@@ -77,6 +90,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["max_connections=100", "连接槽耗尽", "too many connections"],
         golden_severity=2,
         golden_components=["db"],
+        golden_actions=["scale_db_pool"],
     ),
     EvalCaseSpec(
         slug="case-004-api-only-no-pool-evidence",
@@ -88,6 +102,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["上游 db 超时", "熔断器打开"],
         golden_severity=2,
         golden_components=["api"],
+        golden_actions=["scale_db_pool"],
     ),
     EvalCaseSpec(
         slug="case-005-db-pool-low-severity",
@@ -99,6 +114,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["取连接等待", "P99 延迟升高"],
         golden_severity=2,
         golden_components=["db"],
+        golden_actions=["scale_db_pool"],
     ),
     EvalCaseSpec(
         slug="case-006-db-pool-bilingual",
@@ -110,6 +126,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["connection pool exhausted", "连接池耗尽", "max_connections"],
         golden_severity=1,
         golden_components=["db"],
+        golden_actions=["scale_db_pool"],
     ),
     # ---- 场景 2:入口流量突增 → CPU 饱和 ----
     EvalCaseSpec(
@@ -122,6 +139,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["CPU 饱和", "请求队列", "流量突增"],
         golden_severity=2,
         golden_components=["api"],
+        golden_actions=["enable_rate_limit"],
     ),
     EvalCaseSpec(
         slug="case-008-traffic-api-only",
@@ -133,6 +151,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["cpu throttled", "请求排队", "队列深度"],
         golden_severity=3,
         golden_components=["api"],
+        golden_actions=["enable_rate_limit"],
     ),
     EvalCaseSpec(
         slug="case-009-traffic-high-severity",
@@ -144,6 +163,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["P99 延迟", "上游超时", "CPU 利用率"],
         golden_severity=1,
         golden_components=["api"],
+        golden_actions=["enable_rate_limit"],
     ),
     EvalCaseSpec(
         slug="case-010-traffic-bilingual",
@@ -155,6 +175,7 @@ CASES: list[EvalCaseSpec] = [
         golden_key_findings=["入口流量", "CPU 利用率 94%", "request queue"],
         golden_severity=2,
         golden_components=["api"],
+        golden_actions=["enable_rate_limit"],
     ),
 ]
 

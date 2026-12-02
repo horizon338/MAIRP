@@ -8,11 +8,11 @@ from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 
-from src.db.models import Artifact, EvalCase, EvalRun, Incident
+from src.db.models import Artifact, EvalCase, EvalRun, Incident, ToolAction
 from src.db.session import SessionFactory
-from src.eval.cases import CASES
+from src.eval.cases import CASES, case_uuid
 
 
 async def _cleanup_eval_artifact(run_id: str | None, incident_id: str | None) -> None:
@@ -48,7 +48,10 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
         assert {c.slug for c in CASES}.issubset(slugs)
 
         # 单用例回放(规则模式)
-        resp = await client.post("/api/v1/eval/run", json={"case_slugs": ["case-007-traffic-surge"]})
+        resp = await client.post(
+            "/api/v1/eval/run",
+            json={"case_slugs": ["case-007-traffic-surge"]},
+        )
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert len(data["per_case"]) == 1
@@ -71,6 +74,12 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
         assert 0.0 <= metrics["component_coverage"] <= 1.0
         # 墙钟预算比的是整条链路耗时
         assert metrics["within_budget"] is (metrics["elapsed_seconds"] <= 120)
+        # W5 误提率字段存在且口径合法
+        assert "proposal_coverage" in metrics
+        assert 0.0 <= metrics["proposal_coverage"] <= 1.0
+        assert isinstance(metrics["misproposal_count"], int)
+        assert metrics["misproposal_count"] >= 0
+        assert "proposed_count" in metrics
 
         # 落库校验:eval_cases 已同步、eval_runs 有一条新记录
         async with SessionFactory() as session:
@@ -89,6 +98,25 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
             assert incident is not None
             assert incident.status == "resolved"
             assert incident.resolved_at is not None
+
+            # W5:Mitigator 在回放链路里确实落了 proposed 提案行
+            proposed = (
+                await session.execute(
+                    select(func.count())
+                    .select_from(ToolAction)
+                    .where(
+                        ToolAction.incident_id == UUID(incident_id),
+                        ToolAction.status == "proposed",
+                    )
+                )
+            ).scalar_one()
+            assert proposed >= 1
+
+            # W5:golden_actions 已随用例同步进 eval_cases(版本升 2,原地更新不重复)
+            case_row = await session.get(EvalCase, case_uuid("case-007-traffic-surge"))
+            assert case_row is not None
+            assert case_row.version == 2
+            assert "enable_rate_limit" in (case_row.golden or {}).get("expected_actions", [])
 
         # 基线报告端点(从 DB 读,不重跑)
         resp = await client.get("/api/v1/eval/report")

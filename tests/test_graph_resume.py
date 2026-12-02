@@ -13,6 +13,20 @@ from src.graph.build import build_incident_graph
 from src.graph.checkpointer import _connect_kwargs, close_checkpointer, open_checkpointer
 from src.graph.runner import advance, submit_resume, thread_config
 
+# W5 拓扑:Supervisor 循环正常收敛路径的完整节点执行序列
+EXPECTED_SEQUENCE = [
+    "triage",
+    "supervisor",
+    "investigate",
+    "supervisor",
+    "mitigator",
+    "approval_gate",
+    "supervisor",
+    "comms",
+    "supervisor",
+    "finalize",
+]
+
 
 async def _node_events(incident_id: str) -> list[dict]:
     async with SessionFactory() as session:
@@ -52,11 +66,11 @@ async def test_analyze_runs_all_nodes_once(client: AsyncClient, created_incident
     body = run.json()
     assert body["completed"] is True
     assert body["phase"] == "resolved"
-    assert body["rounds"] == 3
+    assert body["rounds"] == 4
     assert body["next"] == []
 
     events = [row["node"] for row in await _node_events(incident_id)]
-    assert events == ["triage", "investigate", "approval_gate", "finalize"]
+    assert events == EXPECTED_SEQUENCE
 
     # 幂等:已完成的事故再次 analyze 不重复执行节点
     again = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
@@ -92,7 +106,7 @@ async def test_interrupt_then_resume_via_api(client: AsyncClient, created_incide
 
     details = await _node_events(incident_id)
     nodes = [row["node"] for row in details]
-    assert nodes == ["triage", "investigate", "approval_gate", "finalize"]
+    assert nodes == EXPECTED_SEQUENCE
     gate = next(row for row in details if row["node"] == "approval_gate")
     assert gate["decision"]["decision"] == "approve"
     assert gate["decision"]["approver"] == "tester"
@@ -130,7 +144,8 @@ async def test_resume_with_new_checkpointer_does_not_redo_nodes(
         await close_checkpointer(saver)
 
     before = [row["node"] for row in await _node_events(incident_id)]
-    assert before == ["triage", "investigate"]
+    # 中断停在 approval_gate 之前:triage→supervisor→investigate→supervisor→mitigator
+    assert before == ["triage", "supervisor", "investigate", "supervisor", "mitigator"]
 
     saver = await open_checkpointer()
     try:
@@ -165,7 +180,11 @@ async def test_cancelled_run_resumes_from_checkpoint(
         await task
     snapshot = await graph.aget_state(thread_config(incident_id))
     assert list(snapshot.next) == ["investigate"]
-    assert [row["node"] for row in await _node_events(incident_id)] == ["triage"]
+    # triage 与首个 supervisor 已完成,investigate 执行中被 kill
+    assert [row["node"] for row in await _node_events(incident_id)] == [
+        "triage",
+        "supervisor",
+    ]
     await close_checkpointer(saver)
 
     saver = await open_checkpointer()
@@ -177,7 +196,7 @@ async def test_cancelled_run_resumes_from_checkpoint(
         await close_checkpointer(saver)
 
     events = [row["node"] for row in await _node_events(incident_id)]
-    assert events == ["triage", "investigate", "approval_gate", "finalize"]
+    assert events == EXPECTED_SEQUENCE
 
 
 async def test_concurrent_analyze_executes_nodes_once(
@@ -194,7 +213,7 @@ async def test_concurrent_analyze_executes_nodes_once(
     assert all(resp.json()["completed"] for resp in responses)
 
     events = [row["node"] for row in await _node_events(incident_id)]
-    assert events == ["triage", "investigate", "approval_gate", "finalize"]
+    assert events == EXPECTED_SEQUENCE
 
 
 async def test_crashed_run_keeps_approval_requirement(
@@ -232,7 +251,7 @@ async def test_crashed_run_keeps_approval_requirement(
         await close_checkpointer(saver)
 
     nodes = [row["node"] for row in await _node_events(incident_id)]
-    assert nodes == ["triage", "investigate", "approval_gate", "finalize"]
+    assert nodes == EXPECTED_SEQUENCE
 
 
 def test_invalid_checkpoint_schema_rejected() -> None:

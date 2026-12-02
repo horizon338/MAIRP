@@ -70,8 +70,9 @@ class AgentRun(Base):
     __tablename__ = "agent_runs"
 
     id: Mapped[uuid.UUID] = mapped_column(UUIDPK, primary_key=True, default=uuid.uuid4)
+    # W5:事故删除时级联清理运行记录,避免 FK 阻塞清理/测试回收
     incident_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUIDPK, ForeignKey("incidents.id"), nullable=True
+        UUIDPK, ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True
     )
     agent: Mapped[str | None] = mapped_column(String(64))
     graph_run_id: Mapped[uuid.UUID | None] = mapped_column(UUIDPK)
@@ -89,8 +90,9 @@ class ToolAction(Base):
     __tablename__ = "tool_actions"
 
     id: Mapped[uuid.UUID] = mapped_column(UUIDPK, primary_key=True, default=uuid.uuid4)
+    # W5:事故删除时级联清理其提案,避免 FK 阻塞清理/测试回收
     incident_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUIDPK, ForeignKey("incidents.id"), nullable=True
+        UUIDPK, ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True
     )
     agent: Mapped[str | None] = mapped_column(String(64))
     tool: Mapped[str | None] = mapped_column(String(128))
@@ -109,8 +111,9 @@ class Approval(Base):
     __tablename__ = "approvals"
 
     id: Mapped[uuid.UUID] = mapped_column(UUIDPK, primary_key=True, default=uuid.uuid4)
+    # W5:删除工具动作时保留审批行,仅置空 action_id
     action_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUIDPK, ForeignKey("tool_actions.id"), nullable=True
+        UUIDPK, ForeignKey("tool_actions.id", ondelete="SET NULL"), nullable=True
     )
     requested_by: Mapped[str | None] = mapped_column(Text)
     decided_by: Mapped[str | None] = mapped_column(Text)
@@ -154,7 +157,8 @@ class EvalRun(Base):
     case_id: Mapped[uuid.UUID | None] = mapped_column(
         UUIDPK, ForeignKey("eval_cases.id"), nullable=True
     )
-    agent_version: Mapped[str | None] = mapped_column(String(64))
+    # W5:AGENT_VERSION 派生串含多个提示词版本,会超过 64 字符,放宽到 128
+    agent_version: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[str | None] = mapped_column(String(64))
     policy_version: Mapped[str | None] = mapped_column(String(64))
     incident_id: Mapped[uuid.UUID | None] = mapped_column(

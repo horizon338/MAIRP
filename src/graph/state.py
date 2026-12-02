@@ -32,3 +32,7 @@ class IncidentState(TypedDict):
     triage: dict[str, Any] | None
     # 证据链摘要 [{evidence_id, kind, source, summary, sha256}]
     evidence: list[dict[str, Any]]
+    # 升级人工原因(rounds_exceeded / duplicate_proposal / low_confidence),未升级为 None
+    escalation_reason: str | None
+    # Supervisor 本轮路由决策(图条件边据此选择下一节点),未决策为 None
+    supervisor_next: str | None

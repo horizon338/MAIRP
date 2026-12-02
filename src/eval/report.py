@@ -42,10 +42,12 @@ _LE_PCT = ("max_hallucination_rate",)
 _LE_RAW = ("avg_mtta_seconds", "max_mtta_seconds", "total_tokens")
 
 
-# 参考指标:W4 无既定阈值,只展示、不参与达标判定
+# 参考指标:无既定阈值,只展示、不参与达标判定
 _REFERENCE = (
     "severity_accuracy",
     "avg_component_coverage",
+    "avg_proposal_coverage",
+    "total_misproposal_count",
     "min_key_finding_coverage",
     "within_budget_count",
 )

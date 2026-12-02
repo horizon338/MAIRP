@@ -31,6 +31,7 @@ def _case_golden(case: EvalCaseSpec) -> dict[str, Any]:
         "key_findings": list(case.golden_key_findings),
         "expected_severity": case.golden_severity,
         "expected_components": list(case.golden_components),
+        "expected_actions": list(case.golden_actions),
     }
 
 

@@ -87,6 +87,14 @@ def compute_metrics(
     component_hit = sum(1 for c in expected_components if c in suspected)
     component_coverage = component_hit / len(expected_components) if expected_components else 1.0
 
+    # W5 止损提案:golden_actions 覆盖率 + 不在 golden 内的误提条数
+    proposed = state.get("proposed_actions", []) or []
+    proposed_tools = [a.get("tool") for a in proposed if isinstance(a, dict) and a.get("tool")]
+    expected_actions = case.golden_actions or []
+    action_hit = sum(1 for g in expected_actions if g in proposed_tools)
+    proposal_coverage = action_hit / len(expected_actions) if expected_actions else 1.0
+    misproposal_count = sum(1 for t in proposed_tools if t not in set(expected_actions))
+
     # MTTA:事故创建 → 首个 triage 节点完成;缺审计时退回整链路耗时
     first_triage = _first_node_ts(audit_events, "triage")
     if first_triage is not None and incident_created_at is not None:
@@ -140,6 +148,9 @@ def compute_metrics(
         "suspected_components": suspected,
         "component_hit": component_hit,
         "component_coverage": round(component_coverage, 4),
+        "proposal_coverage": round(proposal_coverage, 4),
+        "misproposal_count": misproposal_count,
+        "proposed_count": len(proposed_tools),
         "hallucination_rate": round(hallucination_rate, 4),
         "facts_count": len(facts),
         "hypotheses_count": len(hypotheses),
@@ -166,6 +177,7 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
     severities = sum(1 for m in run_metrics if m.get("severity_hit"))
     coverages = [m.get("key_finding_coverage", 0.0) for m in run_metrics]
     components = [m.get("component_coverage", 0.0) for m in run_metrics]
+    proposal_covs = [m.get("proposal_coverage", 0.0) for m in run_metrics]
     hallu = [m.get("hallucination_rate", 0.0) for m in run_metrics]
     mttas = [m.get("mtta_seconds", 0.0) for m in run_metrics]
     return {
@@ -177,6 +189,8 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_key_finding_coverage": round(sum(coverages) / total, 4),
         "min_key_finding_coverage": round(min(coverages), 4),
         "avg_component_coverage": round(sum(components) / total, 4),
+        "avg_proposal_coverage": round(sum(proposal_covs) / total, 4),
+        "total_misproposal_count": sum(m.get("misproposal_count", 0) for m in run_metrics),
         "max_hallucination_rate": round(max(hallu), 4),
         "avg_mtta_seconds": round(sum(mttas) / total, 3),
         "max_mtta_seconds": round(max(mttas), 3),

@@ -37,6 +37,10 @@ class Settings(BaseSettings):
 
     sse_heartbeat_sec: float = 15.0
 
+    # Supervisor 编排约束(W5):轮次超限 / 置信度不足即升级人工
+    eval_max_rounds: int = 8
+    supervisor_confidence_threshold: float = 0.6
+
 
 @lru_cache
 def get_settings() -> Settings:

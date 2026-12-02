@@ -75,6 +75,8 @@ def initial_state(incident: Incident, *, require_approval: bool = False) -> Inci
         "services": list(services),
         "triage": None,
         "evidence": [],
+        "escalation_reason": None,
+        "supervisor_next": None,
     }
 
 
@@ -139,4 +141,7 @@ def state_summary(incident_id: UUID | str, snapshot: StateSnapshot) -> dict[str,
         "facts": values.get("facts", []),
         "hypotheses": values.get("hypotheses", []),
         "evidence": values.get("evidence", []),
+        "proposed_actions": values.get("proposed_actions", []),
+        "comms": values.get("comms", []),
+        "escalation_reason": values.get("escalation_reason"),
     }

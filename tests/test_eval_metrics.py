@@ -243,3 +243,39 @@ def test_aggregate_summary() -> None:
     # 旧数据没有等级/组件字段时按未命中 0 计,不抛异常
     assert agg["severity_accuracy"] == 0.0
     assert agg["avg_component_coverage"] == 0.0
+
+
+def test_proposal_coverage_and_misproposal_count() -> None:
+    """W5 误提率:提案工具对 golden_actions 的覆盖率 + 不在 golden 内的条数。"""
+    case = get_case("case-001-db-pool-full")
+    assert case is not None
+    assert case.golden_actions == ["scale_db_pool"]
+    base = datetime(2026, 12, 1, tzinfo=UTC)
+    base_state = {
+        "phase": "resolved",
+        "facts": [{"claim": "连接池耗尽", "evidence_ids": ["e1"]}],
+        "evidence": [{"evidence_id": "e1"}],
+        "hypotheses": [],
+        "triage": {"analyzer": "rules"},
+    }
+
+    hit = {**base_state, "proposed_actions": [{"tool": "scale_db_pool", "args": {"increase": 20}}]}
+    m = compute_metrics(hit, case, base, [], 1.0)
+    assert m["proposal_coverage"] == 1.0
+    assert m["misproposal_count"] == 0
+    assert m["proposed_count"] == 1
+
+    miss = {**base_state, "proposed_actions": [{"tool": "reboot_server", "args": {}}]}
+    m2 = compute_metrics(miss, case, base, [], 1.0)
+    assert m2["proposal_coverage"] == 0.0
+    assert m2["misproposal_count"] == 1
+
+
+def test_aggregate_includes_proposal_metrics() -> None:
+    metrics = [
+        {"proposal_coverage": 1.0, "misproposal_count": 0, "success": True, "verdict": "pass"},
+        {"proposal_coverage": 0.0, "misproposal_count": 2, "success": True, "verdict": "pass"},
+    ]
+    agg = aggregate(metrics)
+    assert agg["avg_proposal_coverage"] == 0.5
+    assert agg["total_misproposal_count"] == 2
