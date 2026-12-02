@@ -7,7 +7,7 @@
 import time
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from src.db.models import AuditLog, Incident
 from src.db.session import SessionFactory
@@ -49,6 +49,16 @@ async def run_case(graph, case: EvalCaseSpec) -> dict[str, Any]:
 
     metrics = compute_metrics(state, case, incident_created_at, events, elapsed)
 
+    # eval 事故回写结案状态:否则每次回放都会在生产事故表里留下永远 open 的假事故
+    if metrics["resolved"]:
+        async with SessionFactory() as session:
+            await session.execute(
+                update(Incident)
+                .where(Incident.id == incident_id)
+                .values(status="resolved", resolved_at=func.now())
+            )
+            await session.commit()
+
     async with SessionFactory() as session:
         run = await insert_eval_run(
             session,
@@ -72,7 +82,8 @@ async def run_case(graph, case: EvalCaseSpec) -> dict[str, Any]:
 
 
 def _pick_cases(slugs: list[str] | None) -> list[EvalCaseSpec]:
-    if not slugs:
+    """None 表示全部用例;显式空列表表示一个都不跑(与"未指定"区分开)。"""
+    if slugs is None:
         return list_cases()
     picked: list[EvalCaseSpec] = []
     for slug in slugs:

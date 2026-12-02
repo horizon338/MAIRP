@@ -1,6 +1,7 @@
 """测评控制面:触发回放、查看用例与运行结果、拉基线报告。"""
 
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -41,6 +42,10 @@ async def list_cases() -> dict[str, Any]:
 @router.post("/run")
 async def run_eval(payload: EvalRunRequest, session: SessionDep) -> dict[str, Any]:
     """执行回放用例并返回报告。真实 LLM 基线会出网,调用方需预期 ~10s/用例。"""
+    if payload.case_slugs is not None and not payload.case_slugs:
+        raise HTTPException(
+            status_code=400, detail="case_slugs 不能为空数组;不传该字段表示执行全部用例"
+        )
     await sync_eval_cases(session)
     await session.commit()
     graph = await get_graph()
@@ -55,9 +60,12 @@ async def run_eval(payload: EvalRunRequest, session: SessionDep) -> dict[str, An
 async def get_eval_runs(
     session: SessionDep, case_id: str | None = None, limit: int = 100
 ) -> dict[str, Any]:
-    from uuid import UUID
-
-    cid = UUID(case_id) if case_id else None
+    cid: UUID | None = None
+    if case_id:
+        try:
+            cid = UUID(case_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="case_id 必须是合法 UUID") from exc
     runs = await list_eval_runs(session, case_id=cid, limit=limit)
     return {
         "runs": [

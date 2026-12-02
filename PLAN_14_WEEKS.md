@@ -381,19 +381,24 @@
 验收证据:
 
 - `pytest`:**37 passed**(新增 7 个:指标覆盖率全/偏命中、幻觉率统计、判定阈值、MTTA 与 token 聚合、聚合摘要、用例列表与单用例回放落库、未知用例 400);`alembic check` 无模型/迁移漂移,ruff check + format 通过;
-- **真实 LLM 基线(DeepSeek,2026-12-02)**:`python -m src.eval --all` 跑 10 用例,triage + investigator 共 20 次调用全部 HTTP 200,无一次降级;结果落 `eval_runs`,汇总如下:
+- **真实 LLM 基线(DeepSeek,2026-12-02,审查修复后重跑)**:`python -m src.eval --all` 跑 10 用例,triage + investigator 共 20 次调用全部 HTTP 200,无一次降级;结果落 `eval_runs`(`agent_version=agents-v1+triage-v1+investigator-v1`,`prompt_version=investigator-v1+triage-v1`),汇总如下:
 
 | 指标 | 基线 | 目标 | 结论 |
 |---|---|---|---|
 | success_rate | 100.00% | ≥90% | OK |
 | max_hallucination_rate | 0.00% | ≤1% | OK |
-| avg_mtta_seconds | 3.15s | ≤60s | OK |
-| total_tokens | 17,839 | ≤100k | OK |
-| pass_rate | 50.00% | ≥90% | 未达标(见偏差 3) |
-| avg_key_finding_coverage | 41.67% | ≥95% | 未达标(见偏差 3) |
+| avg_mtta_seconds | 4.36s | ≤60s | OK |
+| total_tokens | 18,470 | ≤100k | OK |
+| within_budget_count | 10/10 | — | 全部在 120s 墙钟预算内 |
+| pass_rate | 60.00% | ≥90% | 未达标(见偏差 3) |
+| avg_key_finding_coverage | 46.67% | ≥95% | 未达标(见偏差 3) |
+| severity_accuracy | 60.00% | — | 参考指标,尚无既定阈值 |
+| avg_component_coverage | 100.00% | — | 参考指标,尚无既定阈值 |
 
-- 逐用例:`case-001/003/005/006/008` pass,`case-002/004/007/009/010` 因关键发现未被子串匹配命中而 fail,但全部 `resolved` 且幻觉率为 0;
-- 证据链与审计完整:每用例 artifacts / facts / hypotheses 落库,`llm.call.completed` 记录 model=`deepseek-flash`、prompt 版本 `triage-v1` / `investigator-v1`。
+- 逐用例:`case-001/003/004/005/006/008` pass,`case-002/007/009/010` 因关键发现未被子串匹配命中而 fail;全部 `resolved`、幻觉率 0、组件命中率 100%;
+- 等级偏差集中在"规则推荐比 golden 更保守"(case-001/006/008/009 差 1 级),`case-002/003/004/005/007/010` 等级完全命中;
+- 证据链与审计完整:每用例 artifacts / facts / hypotheses 落库,`llm.call.completed` 记录 model=`deepseek-flash`、prompt 版本 `triage-v1` / `investigator-v1`;10 条 eval 事故均已回写 `status=resolved`。
+- 与修复前基线的对照:pass_rate 50% → 60%、覆盖率 41.67% → 46.67%(同一模型、同一用例,差异来自 LLM 采样波动,不是代码改动导致的指标口径变化——口径变化只新增了 `comp`/`sev` 两列,不影响原有判定)。
 
 偏差与说明:
 
@@ -411,6 +416,22 @@
 | `eval_runs` 无法回溯到具体事故 | 迁移 0003 增加 `incident_id` 列(FK,事故删除后置空) |
 | 测试中配置了远程模型会导致单测出网 | `tests/conftest.py` 已强制 `MAIRP_LLM_MODE=off`,新增 eval 集成测试同样跑规则模式 |
 | 基线报告把幻觉率目标显示为"≥"(语义相反) | 按指标方向(GE/LE)分别渲染,并标注 OK / 未达标 |
+
+审查修复(P0,第二轮):
+
+| 缺陷 | 修复 |
+|---|---|
+| `within_budget` 拿 MTTA 对比 `max_wall_clock_sec`,预算口径错误 | 改为对比 `elapsed_seconds`;MTTA 与墙钟预算拆成两个独立指标 |
+| `golden_severity` / `golden_components` 声明了却从不参与打分 | 新增 `severity_hit` / `severity_delta` / `component_coverage`,并纳入聚合与报告表格 |
+| `GET /eval/runs?case_id=abc` 抛 ValueError 变 500 | 显式捕获并返回 400 |
+| `case_slugs: []` 退化成"跑全部用例",误触发全量回放 | `_pick_cases` 区分 None(全部)与空列表(一个不跑);API 对空数组返回 400 |
+| `agent_version` 硬编码、`prompt_version` 只记 triage | `AGENT_VERSION` 由两个提示词版本派生;`prompt_version` 合并为 `investigator-v1+triage-v1` |
+| eval 事故永远 `status=open`,长期污染事故表 | 回放结案时回写 `status=resolved` + `resolved_at` |
+| 集成测试失败路径不清理,泄漏 eval 事故与 run | 断言包进 `try/finally`;清理改为按响应返回的 `eval_run_id` / `incident_id` 精确删除,去掉会误伤同期基线的 5 秒时间窗 |
+
+验收:`pytest` **42 passed**(新增 5 个:墙钟预算口径、等级/组件准确率、提示词版本合并、空 case_slugs 400、非法 case_id 400);报告新增 `comp` / `sev` 两列与"参考指标"段落。
+
+数据清理:删除修复前遗留的 11 条 `status=open` eval 事故(连带 44 条 artifacts、583 条 checkpoint 行);`eval_runs` 21 条历史全部保留,其中 11 条按 `ON DELETE SET NULL` 变为未关联。清理后全量跑测试无新增残留(eval 事故仍为 10 条 resolved、eval_runs 仍为 21 条)。
 
 
 

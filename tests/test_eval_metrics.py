@@ -125,6 +125,85 @@ def test_mtta_from_first_triage_audit_and_token_aggregation() -> None:
     assert m["prompt_version"] == "triage-v1"
 
 
+def test_within_budget_compares_wall_clock_not_mtta() -> None:
+    """max_wall_clock_sec 是整条链路的墙钟预算,不能用 MTTA 代替。"""
+    case = get_case("case-001-db-pool-full")
+    assert case is not None
+    base = datetime(2026, 12, 1, tzinfo=UTC)
+    events = [_FakeAudit("graph.node.completed", {"node": "triage"}, base + timedelta(seconds=3))]
+    state = {
+        "phase": "resolved",
+        "facts": [{"claim": "连接池耗尽", "evidence_ids": ["e1"]}],
+        "evidence": [{"evidence_id": "e1"}],
+        "hypotheses": [],
+        "triage": {"analyzer": "rules"},
+    }
+    # 用例预算 120s:MTTA 只有 3s,但整条链路跑了 300s,应判超预算
+    m = compute_metrics(state, case, base, events, elapsed_seconds=300.0)
+    assert m["mtta_seconds"] == 3.0
+    assert m["within_budget"] is False
+
+    m_ok = compute_metrics(state, case, base, events, elapsed_seconds=60.0)
+    assert m_ok["within_budget"] is True
+
+
+def test_severity_and_component_accuracy() -> None:
+    """golden 的等级与组件必须参与打分,否则用例里这两个字段是死数据。"""
+    case = get_case("case-001-db-pool-full")
+    assert case is not None
+    assert case.golden_severity == 1
+    assert case.golden_components == ["db", "api"]
+    base = datetime(2026, 12, 1, tzinfo=UTC)
+
+    hit_state = {
+        "phase": "resolved",
+        "facts": [{"claim": "连接池耗尽", "evidence_ids": ["e1"]}],
+        "evidence": [{"evidence_id": "e1"}],
+        "hypotheses": [],
+        "triage": {
+            "analyzer": "rules",
+            "recommended_severity": 1,
+            "suspected_components": ["db", "api"],
+        },
+    }
+    m = compute_metrics(hit_state, case, base, [], 1.0)
+    assert m["severity_hit"] is True
+    assert m["severity_delta"] == 0
+    assert m["component_hit"] == 2
+    assert m["component_coverage"] == 1.0
+
+    # 等级差 1 级 + 只命中一半组件
+    miss_state = {
+        **hit_state,
+        "triage": {"analyzer": "rules", "recommended_severity": 2, "suspected_components": ["db"]},
+    }
+    m2 = compute_metrics(miss_state, case, base, [], 1.0)
+    assert m2["severity_hit"] is False
+    assert m2["severity_delta"] == 1
+    assert m2["component_hit"] == 1
+    assert m2["component_coverage"] == 0.5
+
+
+def test_prompt_version_merges_both_agents() -> None:
+    """只记 triage 版本会让 investigator 的改动无法归因。"""
+    case = get_case("case-001-db-pool-full")
+    assert case is not None
+    base = datetime(2026, 12, 1, tzinfo=UTC)
+    events = [
+        _FakeAudit("llm.call.completed", {"prompt_version": "triage-v1", "model": "m"}),
+        _FakeAudit("llm.call.completed", {"prompt_version": "investigator-v1", "model": "m"}),
+    ]
+    state = {
+        "phase": "resolved",
+        "facts": [{"claim": "连接池耗尽", "evidence_ids": ["e1"]}],
+        "evidence": [{"evidence_id": "e1"}],
+        "hypotheses": [],
+        "triage": {"analyzer": "llm", "prompt_version": "triage-v1"},
+    }
+    m = compute_metrics(state, case, base, events, 1.0)
+    assert m["prompt_version"] == "investigator-v1+triage-v1"
+
+
 def test_aggregate_summary() -> None:
     metrics = [
         {
@@ -161,3 +240,6 @@ def test_aggregate_summary() -> None:
     assert agg["pass_rate"] == round(2 / 3, 4)
     assert agg["max_hallucination_rate"] == 0.5
     assert agg["total_tokens"] == 150
+    # 旧数据没有等级/组件字段时按未命中 0 计,不抛异常
+    assert agg["severity_accuracy"] == 0.0
+    assert agg["avg_component_coverage"] == 0.0

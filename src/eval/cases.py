@@ -7,8 +7,12 @@
 import uuid
 from dataclasses import dataclass
 
+from src.agents.prompts import INVESTIGATOR_PROMPT_VERSION, TRIAGE_PROMPT_VERSION
+
 EVAL_CASE_VERSION = 1
-AGENT_VERSION = "agents-v1"
+# Agent 版本由提示词版本派生:任一提示词升版都会改变它,
+# 否则 eval_runs 里两轮不同 Agent 的基线在库里长得一模一样,无法区分。
+AGENT_VERSION = f"agents-v1+{TRIAGE_PROMPT_VERSION}+{INVESTIGATOR_PROMPT_VERSION}"
 
 # 用例 id 用 uuid5 从 slug 派生,保证跨环境稳定、可重复落库不重复
 _CASE_NS = uuid.UUID("6f7c2a10-3b9e-4d2f-8a1c-7b5e6d4c3b2a")

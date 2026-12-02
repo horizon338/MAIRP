@@ -4,7 +4,7 @@
 只断言流程跑通 + 关键产物存在,不断言具体覆盖率(规则输出可能随用例措辞波动)。
 """
 
-from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
@@ -15,69 +15,103 @@ from src.db.session import SessionFactory
 from src.eval.cases import CASES
 
 
-async def _cleanup_eval_runs_since(cutoff: datetime) -> None:
+async def _cleanup_eval_artifact(run_id: str | None, incident_id: str | None) -> None:
+    """按 id 精确清理本次用例产生的数据,避免时间窗误伤同期真实基线。"""
+    if run_id is None and incident_id is None:
+        return
     async with SessionFactory() as session:
-        rows = await session.execute(select(EvalRun).where(EvalRun.created_at >= cutoff))
-        runs = list(rows.scalars().all())
-        incident_ids = [r.incident_id for r in runs if r.incident_id is not None]
-        for run in runs:
-            await session.delete(run)
-        if incident_ids:
-            await session.execute(delete(Artifact).where(Artifact.incident_id.in_(incident_ids)))
-            await session.execute(delete(Incident).where(Incident.id.in_(incident_ids)))
+        if run_id is not None:
+            await session.execute(delete(EvalRun).where(EvalRun.id == UUID(run_id)))
+        if incident_id is not None:
+            iid = UUID(incident_id)
+            await session.execute(delete(Artifact).where(Artifact.incident_id == iid))
+            await session.execute(delete(Incident).where(Incident.id == iid))
             for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
                 await session.execute(
-                    text(f"DELETE FROM langgraph.{table} WHERE thread_id = ANY(:ids)"),
-                    {"ids": [str(i) for i in incident_ids]},
+                    text(f"DELETE FROM langgraph.{table} WHERE thread_id = :tid"),
+                    {"tid": str(iid)},
                 )
         await session.commit()
 
 
 @pytest.mark.asyncio
 async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
-    cutoff = datetime.now(UTC) - timedelta(seconds=5)
+    run_id: str | None = None
+    incident_id: str | None = None
+    # 断言失败也必须清理,否则失败路径会在库里留下 eval 事故与 eval_runs
+    try:
+        # 用例列表
+        resp = await client.get("/api/v1/eval/cases")
+        assert resp.status_code == 200
+        body = resp.json()
+        slugs = {c["slug"] for c in body["cases"]}
+        assert {c.slug for c in CASES}.issubset(slugs)
 
-    # 用例列表
-    resp = await client.get("/api/v1/eval/cases")
-    assert resp.status_code == 200
-    body = resp.json()
-    slugs = {c["slug"] for c in body["cases"]}
-    assert {c.slug for c in CASES}.issubset(slugs)
+        # 单用例回放(规则模式)
+        resp = await client.post("/api/v1/eval/run", json={"case_slugs": ["case-007-traffic-surge"]})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert len(data["per_case"]) == 1
+        row = data["per_case"][0]
+        metrics = row["metrics"]
+        # 先记下 id,后续断言即使失败也能精确清理
+        run_id = row["eval_run_id"]
+        incident_id = row["incident_id"]
+        assert row["case_slug"] == "case-007-traffic-surge"
+        assert row["verdict"] in ("pass", "fail")
+        assert metrics["analyzer"].startswith("rules")  # conftest 强制关 LLM
+        assert metrics["token_total"] == 0
+        assert metrics["hallucination_rate"] == 0.0
+        assert metrics["facts_count"] >= 1
+        assert metrics["evidence_count"] >= 1
+        # golden 的等级/组件确实进入了指标(缺陷:声明了却从不打分)
+        assert metrics["golden_severity"] == 2
+        assert metrics["golden_components"] == ["api"]
+        assert isinstance(metrics["severity_hit"], bool)
+        assert 0.0 <= metrics["component_coverage"] <= 1.0
+        # 墙钟预算比的是整条链路耗时
+        assert metrics["within_budget"] is (metrics["elapsed_seconds"] <= 120)
 
-    # 单用例回放(规则模式)
-    resp = await client.post("/api/v1/eval/run", json={"case_slugs": ["case-007-traffic-surge"]})
-    assert resp.status_code == 200, resp.text
-    data = resp.json()
-    assert len(data["per_case"]) == 1
-    row = data["per_case"][0]
-    metrics = row["metrics"]
-    assert row["case_slug"] == "case-007-traffic-surge"
-    assert row["verdict"] in ("pass", "fail")
-    assert metrics["analyzer"].startswith("rules")  # conftest 强制关 LLM
-    assert metrics["token_total"] == 0
-    assert metrics["hallucination_rate"] == 0.0
-    assert metrics["facts_count"] >= 1
-    assert metrics["evidence_count"] >= 1
+        # 落库校验:eval_cases 已同步、eval_runs 有一条新记录
+        async with SessionFactory() as session:
+            case_count = await session.execute(select(EvalCase))
+            assert len(list(case_count.scalars().all())) >= len(CASES)
+            persisted = await session.get(EvalRun, UUID(run_id))
+            assert persisted is not None
+            assert persisted.incident_id is not None
+            assert str(persisted.incident_id) == incident_id
+            assert persisted.verdict == row["verdict"]
+            # agent_version 由提示词版本派生,提示词升版必须能反映出来
+            assert "triage-v1" in persisted.agent_version
 
-    # 落库校验:eval_cases 已同步、eval_runs 有一条新记录
-    async with SessionFactory() as session:
-        case_count = await session.execute(select(EvalCase))
-        assert len(list(case_count.scalars().all())) >= len(CASES)
-        rows = await session.execute(select(EvalRun).where(EvalRun.created_at >= cutoff))
-        persisted = list(rows.scalars().all())
-        assert len(persisted) == 1
-        assert persisted[0].incident_id is not None
-        assert persisted[0].verdict == row["verdict"]
+            # eval 事故必须回写结案状态,不能长期以 open 状态堆在事故表里
+            incident = await session.get(Incident, UUID(incident_id))
+            assert incident is not None
+            assert incident.status == "resolved"
+            assert incident.resolved_at is not None
 
-    # 基线报告端点(从 DB 读,不重跑)
-    resp = await client.get("/api/v1/eval/report")
-    assert resp.status_code == 200
-    assert "summary" in resp.json()
-
-    await _cleanup_eval_runs_since(cutoff)
+        # 基线报告端点(从 DB 读,不重跑)
+        resp = await client.get("/api/v1/eval/report")
+        assert resp.status_code == 200
+        assert "summary" in resp.json()
+    finally:
+        await _cleanup_eval_artifact(run_id, incident_id)
 
 
 @pytest.mark.asyncio
 async def test_eval_run_unknown_case_returns_400(client: AsyncClient) -> None:
     resp = await client.post("/api/v1/eval/run", json={"case_slugs": ["not-a-real-case"]})
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_eval_run_empty_case_list_returns_400(client: AsyncClient) -> None:
+    """空数组不能退化成"跑全部用例",否则误触发全量回放会真实消耗 token。"""
+    resp = await client.post("/api/v1/eval/run", json={"case_slugs": []})
+    assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_eval_runs_invalid_case_id_returns_400(client: AsyncClient) -> None:
+    resp = await client.get("/api/v1/eval/runs", params={"case_id": "not-a-uuid"})
     assert resp.status_code == 400

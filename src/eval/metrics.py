@@ -3,8 +3,10 @@
 指标来自 README §4.3.2:
   - 任务成功率:phase==resolved 的比例
   - 关键发现覆盖率:golden.key_findings 被 facts/hypotheses 命中的比例
+  - 分诊准确率:推荐等级是否命中 golden.severity;疑似组件对 golden.components 的覆盖率
   - 幻觉率:引用不存在证据的 claim 占比(已保留 facts 的越界引用 + 被拒 claim)
   - MTTA:事故创建 → 首个 triage 节点完成(审计时间戳)
+  - 墙钟预算:整条链路耗时 vs case.max_wall_clock_sec(与 MTTA 是两个不同口径)
   - token 成本:llm.call.completed 审计汇总
 """
 
@@ -71,6 +73,20 @@ def compute_metrics(
     total_claims = len(facts) + rejected
     hallucination_rate = (invalid_in_facts + rejected) / total_claims if total_claims else 0.0
 
+    # 分诊准确率:推荐等级是否等于 golden;疑似组件对 golden.components 的覆盖率
+    recommended_severity = triage.get("recommended_severity")
+    severity_hit = recommended_severity == case.golden_severity
+    # 图在 triage 之前失败时 triage 为 None,此时等级不可比较
+    severity_delta = (
+        abs(recommended_severity - case.golden_severity)
+        if isinstance(recommended_severity, int)
+        else None
+    )
+    suspected = [c for c in (triage.get("suspected_components") or []) if isinstance(c, str)]
+    expected_components = case.golden_components or []
+    component_hit = sum(1 for c in expected_components if c in suspected)
+    component_coverage = component_hit / len(expected_components) if expected_components else 1.0
+
     # MTTA:事故创建 → 首个 triage 节点完成;缺审计时退回整链路耗时
     first_triage = _first_node_ts(audit_events, "triage")
     if first_triage is not None and incident_created_at is not None:
@@ -96,11 +112,12 @@ def compute_metrics(
 
     analyzer = triage.get("analyzer", "unknown")
     model = triage.get("model") or (models[-1] if models else None)
-    prompt_version = triage.get("prompt_version") or (
-        prompt_versions[-1] if prompt_versions else None
-    )
+    # 合并 triage / investigator 的提示词版本:只记一个会导致基线无法归因到具体改动
+    unique_prompts = sorted(set(prompt_versions))
+    prompt_version = "+".join(unique_prompts) or triage.get("prompt_version")
 
-    within_budget = mtta <= case.max_wall_clock_sec
+    # 墙钟预算比的是整条链路耗时,不能拿 MTTA 代替(MTTA 不含 investigate / finalize)
+    within_budget = elapsed_seconds <= case.max_wall_clock_sec
 
     # W4 v1 判定规则:成功 + 覆盖率 ≥ 0.5 + 幻觉率 == 0
     verdict = "pass" if success and coverage >= 0.5 and hallucination_rate == 0.0 else "fail"
@@ -115,6 +132,14 @@ def compute_metrics(
         "key_findings_total": len(findings),
         "key_findings_hit": hit,
         "key_finding_coverage": round(coverage, 4),
+        "golden_severity": case.golden_severity,
+        "recommended_severity": recommended_severity,
+        "severity_hit": severity_hit,
+        "severity_delta": severity_delta,
+        "golden_components": list(expected_components),
+        "suspected_components": suspected,
+        "component_hit": component_hit,
+        "component_coverage": round(component_coverage, 4),
         "hallucination_rate": round(hallucination_rate, 4),
         "facts_count": len(facts),
         "hypotheses_count": len(hypotheses),
@@ -138,7 +163,9 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(run_metrics)
     success = sum(1 for m in run_metrics if m.get("success"))
     passed = sum(1 for m in run_metrics if m.get("verdict") == "pass")
+    severities = sum(1 for m in run_metrics if m.get("severity_hit"))
     coverages = [m.get("key_finding_coverage", 0.0) for m in run_metrics]
+    components = [m.get("component_coverage", 0.0) for m in run_metrics]
     hallu = [m.get("hallucination_rate", 0.0) for m in run_metrics]
     mttas = [m.get("mtta_seconds", 0.0) for m in run_metrics]
     return {
@@ -146,8 +173,10 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
         "passes": passed,
         "pass_rate": round(passed / total, 4),
         "success_rate": round(success / total, 4),
+        "severity_accuracy": round(severities / total, 4),
         "avg_key_finding_coverage": round(sum(coverages) / total, 4),
         "min_key_finding_coverage": round(min(coverages), 4),
+        "avg_component_coverage": round(sum(components) / total, 4),
         "max_hallucination_rate": round(max(hallu), 4),
         "avg_mtta_seconds": round(sum(mttas) / total, 3),
         "max_mtta_seconds": round(max(mttas), 3),
