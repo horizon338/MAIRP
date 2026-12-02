@@ -20,7 +20,7 @@ from src.agents.triage import triage_incident
 from src.db.audit import write_audit
 from src.db.models import Incident
 from src.db.session import SessionFactory
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
 
 NODE_EVENT = "graph.node.completed"
 
@@ -136,6 +136,8 @@ async def mitigator_node(state: IncidentState, config: RunnableConfig) -> dict[s
             *outcome["proposed_actions"],
         ],
         "summary": outcome["summary"],
+        # 必须回写:Supervisor 只从 state 读该标记来判断"模型在原地重复提案"
+        "duplicate_proposal": outcome.get("duplicate_proposal", False),
     }
 
 
@@ -199,7 +201,7 @@ async def finalize_node(state: IncidentState, config: RunnableConfig) -> dict[st
         "summary": (
             f"{state.get('summary', '')}结案:证据链 {evidence_count} 条,"
             f"止损提案 {proposed_count} 条,通告 {comms_count} 条。"
-        ),
+        )[:SUMMARY_MAX],
     }
 
 
@@ -209,5 +211,5 @@ async def escalate_node(state: IncidentState, config: RunnableConfig) -> dict[st
     await _audit(state["incident_id"], "escalate", {"reason": reason})
     return {
         "phase": "escalated",
-        "summary": f"{state.get('summary', '')}已升级人工:{reason}。",
+        "summary": f"{state.get('summary', '')}已升级人工:{reason}。"[:SUMMARY_MAX],
     }

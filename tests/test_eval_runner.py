@@ -84,7 +84,7 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
         # 落库校验:eval_cases 已同步、eval_runs 有一条新记录
         async with SessionFactory() as session:
             case_count = await session.execute(select(EvalCase))
-            assert len(list(case_count.scalars().all())) >= len(CASES)
+            assert len(list(case_count.scalars().all())) == len(CASES)
             persisted = await session.get(EvalRun, UUID(run_id))
             assert persisted is not None
             assert persisted.incident_id is not None

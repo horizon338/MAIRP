@@ -7,8 +7,10 @@ from sqlalchemy import func, select
 from src.agents.mitigator import _normalize_llm_actions, mitigate_incident
 from src.db.models import AuditLog, ToolAction
 from src.db.session import SessionFactory
+from src.graph.nodes import mitigator_node
 
 TOOL_EVENT = "tool.call.completed"
+INCIDENT_ID = "00000000-0000-0000-0000-000000000001"
 
 
 async def _create_incident(client, created_incidents: list) -> dict:
@@ -76,10 +78,13 @@ async def test_repeated_generation_does_not_duplicate_row(client, created_incide
     hyps = [{"text": "入口流量突增导致 CPU 饱和", "confidence": 0.8, "evidence_ids": []}]
     first = await mitigate_incident(_state(incident["id"], hyps))
     action = first["proposed_actions"][0]
+    assert first["duplicate_proposal"] is False
 
     # 第二次:state 已含该提案,应不再追加,tool_actions 不新增行
     second = await mitigate_incident(_state(incident["id"], hyps, proposed_actions=[action]))
     assert second["proposed_actions"] == []
+    # 重复提案必须被标记,Supervisor 据此升级人工(否则该规则在图中不可达)
+    assert second["duplicate_proposal"] is True
     async with SessionFactory() as session:
         assert await _count_actions(session, incident["id"]) == 1
 
@@ -113,6 +118,43 @@ async def test_mitigator_never_executes_tools(client, created_incidents) -> None
             )
         ).scalar_one()
         assert executing == 0
+
+
+def test_normalize_accepts_string_rollback_plan() -> None:
+    """模型常把回滚方案写成字符串;必须收敛为 steps 结构而不是整段丢弃。"""
+    data = {
+        "actions": [
+            {
+                "tool": "scale_db_pool",
+                "args": {"increase": 20},
+                "risk_level": "L2",
+                "rollback_plan": "把连接池上限改回 100",
+            }
+        ]
+    }
+    actions = _normalize_llm_actions(data)
+    assert actions[0]["rollback_plan"] == {"steps": ["把连接池上限改回 100"]}
+
+
+async def test_mitigator_node_writes_duplicate_flag(client, created_incidents) -> None:
+    """节点必须把重复提案标记回写 state,否则 Supervisor 的升级规则不可达。"""
+    incident = await _create_incident(client, created_incidents)
+    existing = {
+        "action_id": "mitigator:x",
+        "tool": "scale_db_pool",
+        "args": {"increase": 20},
+        "risk_level": "L2",
+        "rollback_plan": {"steps": ["还原"]},
+        "status": "proposed",
+    }
+    state = _state(
+        incident["id"],
+        [{"text": "数据库连接池耗尽", "confidence": 0.8, "evidence_ids": []}],
+        proposed_actions=[existing],
+    )
+    outcome = await mitigator_node(state, {})
+    assert outcome["duplicate_proposal"] is True
+    assert outcome["proposed_actions"]  # 已含原提案,不应清空
 
 
 def test_normalize_enforces_l2_l3_rollback_nonempty() -> None:

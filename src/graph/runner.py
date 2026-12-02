@@ -77,6 +77,7 @@ def initial_state(incident: Incident, *, require_approval: bool = False) -> Inci
         "evidence": [],
         "escalation_reason": None,
         "supervisor_next": None,
+        "duplicate_proposal": False,
     }
 
 

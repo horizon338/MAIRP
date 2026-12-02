@@ -44,6 +44,10 @@ class RunState(BaseModel):
     facts: list[dict[str, Any]] = Field(default_factory=list)
     hypotheses: list[dict[str, Any]] = Field(default_factory=list)
     evidence: list[dict[str, Any]] = Field(default_factory=list)
+    # W5:止损提案草稿与通告草稿(与 state 一致,缺失时 schema 会静默丢弃)
+    proposed_actions: list[dict[str, Any]] = Field(default_factory=list)
+    comms: list[dict[str, Any]] = Field(default_factory=list)
+    escalation_reason: str | None = None
 
 
 class ResumeRequest(BaseModel):

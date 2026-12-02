@@ -185,7 +185,7 @@
 ---
 
 ## Task 10:真实 LLM 远程验证 + 重跑基线 + 记录
-**Priority**:high | **Status**:pending
+**Priority**:high | **Status**:completed
 **映射 AC**:AC11、AC12、AC13
 **依赖**:Task 9
 
@@ -200,4 +200,4 @@
 - rubric(AC12):success_rate 较 W4 基线下降 ≤10% 且全部终止(阈值≥1)。
 - rubric(AC13):抽样 `/state` 摘要质量达标(阈值≥1)。
 
-**Completion Evidence**:待实现后填写。
+**Completion Evidence**:真实 DeepSeek 第三轮基线 10 用例全量通过(HTTP 200、无异常),`agent_version` 含 `supervisor-v3`/`mitigator-v2`/`comms-v1`,**10/10 收敛 `resolved`**;**success_rate 100%**(与 W4 持平,AC12 达标)、幻觉率 0%、MTTA 3.85s、tokens 63,736(≤100k)、10/10 在墙钟预算内;`proposal_coverage` 全部 1.0、`total_misproposal_count=9`。降级链路真实触发:审计含 2 条 `llm.fallback`(investigator 无可溯源假设)。摘要由 `_rolling_summary` 生成,含阶段与关键计数、长度 ≤200(`test_rolling_summary_bounded_and_informative` + `test_decide_supervisor_converges_when_complete` 断言,AC13 达标)。三轮迭代与两处真实模型缺陷(置信度未校准、Supervisor 在 comms 空转)已记入 `PLAN_14_WEEKS.md` 的 W5 偏差表。

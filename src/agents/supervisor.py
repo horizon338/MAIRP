@@ -22,7 +22,7 @@ from src.agents.prompts import (
 )
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
 from src.settings import get_settings
 
 AGENT = "agent:supervisor"
@@ -30,9 +30,6 @@ ANALYZER_RULES = "rules-v1"
 ANALYZER_LLM = "llm"
 LLM_CALL_EVENT = "llm.call.completed"
 LLM_FALLBACK_EVENT = "llm.fallback"
-
-# 滚动摘要长度上限(字符)
-SUMMARY_MAX = 200
 
 VALID_NEXT = {"investigate", "mitigator", "comms", "finalize", "escalate"}
 PHASE_BY_NEXT = {
@@ -183,7 +180,29 @@ def _normalize_llm_decision(data: dict[str, Any]) -> SupervisorDecision | None:
     )
 
 
-async def _audit_llm_call(incident_id: str, response, fallback_reason: str | None) -> None:
+def _inconsistent_route(next_step: str, state: IncidentState) -> str | None:
+    """LLM 路由指向已完成的阶段时返回原因,由调用方降级 rules 避免空转。
+
+    判定表已写进提示词,但模型仍可能重复选择已完成的 specialist,
+    导致在上限前反复空转(实测曾在 comms 上连转 4 轮)。这里是终止性硬保障。
+    finalize 同样受约束:收敛要求假设 / 提案 / 通告三者齐备,提前结案属于不一致。
+    """
+    if next_step == "investigate" and state.get("hypotheses"):
+        return "已有假设仍要求 investigate"
+    if next_step == "mitigator" and state.get("proposed_actions"):
+        return "已有提案仍要求 mitigator"
+    if next_step == "comms" and state.get("comms"):
+        return "已有通告仍要求 comms"
+    if next_step == "finalize" and not (
+        state.get("hypotheses") and state.get("proposed_actions") and state.get("comms")
+    ):
+        return "收敛条件未满足却要求 finalize"
+    return None
+
+
+async def _audit_llm_call(
+    incident_id: str, response, fallback_reason: str | None, guard_reason: str | None = None
+) -> None:
     async with SessionFactory() as session:
         if fallback_reason is not None:
             await write_audit(
@@ -194,18 +213,21 @@ async def _audit_llm_call(incident_id: str, response, fallback_reason: str | Non
                 detail={"agent": "supervisor", "reason": fallback_reason},
             )
         else:
+            detail = {
+                "agent": "supervisor",
+                "model": response.model,
+                "prompt_version": SUPERVISOR_PROMPT_VERSION,
+                "prompt_tokens": response.prompt_tokens,
+                "completion_tokens": response.completion_tokens,
+            }
+            if guard_reason is not None:
+                detail["route_guard"] = guard_reason
             await write_audit(
                 session,
                 actor=AGENT,
                 event_type=LLM_CALL_EVENT,
                 incident_id=incident_id,
-                detail={
-                    "agent": "supervisor",
-                    "model": response.model,
-                    "prompt_version": SUPERVISOR_PROMPT_VERSION,
-                    "prompt_tokens": response.prompt_tokens,
-                    "completion_tokens": response.completion_tokens,
-                },
+                detail=detail,
             )
         await session.commit()
 
@@ -244,9 +266,14 @@ async def decide_supervisor(state: IncidentState, *, rounds: int) -> SupervisorD
         if response is not None:
             candidate = _normalize_llm_decision(response.data)
             if candidate is not None:
-                candidate.model = response.model
-                base = candidate
-                await _audit_llm_call(incident_id, response, None)
+                guard = _inconsistent_route(candidate.next, state)
+                if guard is not None:
+                    # 保留 token 记账,同时把被拦截的路由写进审计便于归因
+                    await _audit_llm_call(incident_id, response, None, guard_reason=guard)
+                else:
+                    candidate.model = response.model
+                    base = candidate
+                    await _audit_llm_call(incident_id, response, None)
             else:
                 await _audit_llm_call(incident_id, response, "模型输出 next 非法,降级 rules")
 
@@ -258,6 +285,8 @@ async def decide_supervisor(state: IncidentState, *, rounds: int) -> SupervisorD
         base,
         rounds=rounds,
         max_rounds=max_rounds,
-        has_duplicate=has_duplicate_proposal(state.get("proposed_actions") or []),
+        # Mitigator 会先按签名去重,所以"模型重复提出同一动作"只能靠它回写的标记捕获
+        has_duplicate=bool(state.get("duplicate_proposal"))
+        or has_duplicate_proposal(state.get("proposed_actions") or []),
         threshold=threshold,
     )

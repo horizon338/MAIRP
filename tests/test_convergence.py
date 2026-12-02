@@ -72,6 +72,22 @@ async def test_normal_run_converges_and_writes_resolved(client, created_incident
         assert proposed >= 1
 
 
+async def test_state_endpoint_exposes_w5_fields(client, created_incidents) -> None:
+    """AC10:/state 必须真的返回提案与通告,而不是被 schema 静默丢弃。"""
+    incident = await _create_incident(client, created_incidents)
+    run = await client.post(f"/api/v1/incidents/{incident.id}/analyze")
+    assert run.status_code == 200
+
+    state = (await client.get(f"/api/v1/incidents/{incident.id}/state")).json()
+    assert state["rounds"] == 4
+    assert state["proposed_actions"]
+    assert state["proposed_actions"][0]["status"] == "proposed"
+    assert state["comms"]
+    assert state["comms"][0]["channel"] == "mock"
+    assert state["comms"][0]["status"] == "draft"
+    assert state["escalation_reason"] is None
+
+
 async def test_forced_rounds_limit_escalates_without_resolved_at(
     client, created_incidents, monkeypatch
 ) -> None:

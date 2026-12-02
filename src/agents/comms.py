@@ -10,11 +10,9 @@ from src.agents.llm import LLMError, get_llm_client
 from src.agents.prompts import COMMS_PROMPT_VERSION, COMMS_SYSTEM, comms_user_prompt
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
 
 AGENT = "agent:comms"
-ANALYZER_RULES = "rules-v1"
-ANALYZER_LLM = "llm"
 LLM_CALL_EVENT = "llm.call.completed"
 LLM_FALLBACK_EVENT = "llm.fallback"
 
@@ -98,7 +96,7 @@ async def draft_comms(state: IncidentState) -> dict[str, Any]:
     incident_id = state["incident_id"]
     # 幂等:已有通告则跳过,避免重跑时重复追加
     if state.get("comms"):
-        return {"comms": [], "summary": state.get("summary", "")}
+        return {"comms": [], "summary": (state.get("summary") or "")[:SUMMARY_MAX]}
 
     drafts = _rules_comms(state)
 
@@ -126,4 +124,4 @@ async def draft_comms(state: IncidentState) -> dict[str, Any]:
                 await _audit_llm(incident_id, reason="模型未产出合法通告,降级 rules")
 
     summary = f"{state.get('summary', '')}通告草稿 {len(drafts)} 条已起草。"
-    return {"comms": drafts, "summary": summary}
+    return {"comms": drafts, "summary": summary[:SUMMARY_MAX]}

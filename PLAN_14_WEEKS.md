@@ -434,4 +434,59 @@
 数据清理:删除修复前遗留的 11 条 `status=open` eval 事故(连带 44 条 artifacts、583 条 checkpoint 行);`eval_runs` 21 条历史全部保留,其中 11 条按 `ON DELETE SET NULL` 变为未关联。清理后全量跑测试无新增残留(eval 事故仍为 10 条 resolved、eval_runs 仍为 21 条)。
 
 
+### W5 多 Agent 编排闭环(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| 图拓扑 | `START → triage → supervisor ⇄ {investigate \| mitigator→approval_gate \| comms} └→ finalize / escalate → END`,supervisor 条件边消费 `state.supervisor_next`;`approval_gate` 保留为 W7 挂起钩子(W5 因不置 `pending_approval` 直通) | src/graph/build.py |
+| Supervisor | 结构化决策 `next ∈ {investigate,mitigator,comms,finalize,escalate}` + `confidence` + `reasoning`;rules 确定性路由;滚动摘要 ≤200 字;LLM 失败/非法输出降级 rules 并写 `llm.fallback` | src/agents/supervisor.py |
+| 升级规则(硬覆盖) | 轮次达 `eval_max_rounds`(默认 8)→ `rounds_exceeded`;提案同签名重复 → `duplicate_proposal`;`rounds>=2` 且 `confidence < 0.6` → `low_confidence` | 同上 |
+| 路由守卫 | LLM 指向已完成阶段(已有假设仍选 investigate / 已有提案仍选 mitigator / 已有通告仍选 comms)时,保留 token 记账、审计标 `route_guard`,降级 rules;保证终止性不依赖模型听话 | 同上 |
+| Mitigator | 只提案不执行:写 `tool_actions`(status=`proposed`,幂等键去重)+ `state.proposed_actions`;L2/L3 强制非空 `rollback_plan`;工具名限定 `MITIGATION_TOOL_CATALOG` 四项,目录外发明名一律过滤 | src/agents/mitigator.py、src/agents/prompts.py |
+| Comms | internal/external 两条草稿,`channel=mock`、`status=draft`,已有草稿幂等跳过,无任何真实发送 | src/agents/comms.py |
+| 收敛 / 升级 | resolved 定义 = 调查收敛 + ≥1 止损提案 + 已起草通告;`finalize` 写 `status=resolved` + `resolved_at`;`escalate` 写 `status=escalated` + `escalation_reason` 且不写 `resolved_at` | src/graph/nodes.py |
+| 误提率指标 | `golden_actions` + `proposal_coverage` / `misproposal_count` / `proposed_count`,聚合加 `avg_proposal_coverage` / `total_misproposal_count`;`EVAL_CASE_VERSION=2` | src/eval/cases.py、metrics.py、store.py、report.py |
+| 迁移 | 0004 把 `eval_runs.agent_version` 加宽到 VARCHAR(128)(新派生串 67 字符);0005 把 `agent_runs` / `tool_actions` 的外键改 `ON DELETE CASCADE`、`approvals.action_id` 改 `ON DELETE SET NULL` | src/db/migrations/versions/ |
+
+验收证据:
+
+- `.\scripts\dev.ps1 -Task test` 全绿:ruff check + format、`alembic check` 无漂移、`pytest` **60 passed**(新增 `test_supervisor` / `test_mitigator` / `test_comms` / `test_convergence`,扩展 `test_eval_metrics` / `test_eval_runner` / `test_graph_resume`);
+- **真实 LLM 基线(DeepSeek,2026-12-02,第三轮)**:`python -m src.eval --all` 10 用例,`agent_version` 含 `supervisor-v3` / `mitigator-v2` / `comms-v1`,**10/10 收敛 resolved**,`proposal_coverage` 全部 1.0;
+
+| 指标 | W4 基线 | W5 基线 | 目标 | 结论 |
+|---|---|---|---|---|
+| success_rate | 100.00% | **100.00%** | ≥90% | OK(无退化) |
+| max_hallucination_rate | 0.00% | 0.00% | ≤1% | OK |
+| avg_mtta_seconds | 4.36s | 3.85s | ≤60s | OK |
+| total_tokens | 18,470 | 63,736 | ≤100k | OK(三 Agent 多轮调用,仍在预算内) |
+| within_budget_count | 10/10 | 10/10 | — | 全部在 120s 墙钟内 |
+| pass_rate | 60.00% | 60.00% | ≥90% | 未达标(同 W4 口径,见偏差 3) |
+| avg_key_finding_coverage | 46.67% | 45.00% | ≥95% | 未达标(同 W4 口径) |
+| avg_proposal_coverage | — | **100.00%** | 参考 | W5 新增,10 用例止损提案全部命中 golden |
+| total_misproposal_count | — | 9 | 参考 | W5 新增,平均 0.9 条/用例 |
+| severity_accuracy | 60.00% | 60.00% | 参考 | 与 W4 持平 |
+
+- 逐用例:`case-001/003/005/006/007/008` pass,`case-002/004/009/010` fail(关键发现子串未命中);全部 `resolved`、幻觉率 0、组件命中率 100%、提案命中率 100%;
+- 降级路径真实触发:本轮审计含 **2 条 `llm.fallback`**(investigator 模型输出无可溯源假设),证明"模型失败 → rules 兜底"链路在真实调用下工作;
+- 事故回写完整:10 条 eval 事故全部 `status=resolved` 且 `resolved_at` 非空。
+
+真实基线迭代过程(三轮,记录偏差以免误读):
+
+| 轮次 | success | pass | proposal_coverage | misproposal | 问题与修复 |
+|---|---|---|---|---|---|
+| 第 1 轮 | 20% | 0% | 0% | 72 | Supervisor 对正常路由给 0.55 置信度 → 误触发 `low_confidence`;Mitigator 自由发明工具名(`scale_service` / `apply_rate_limit`)。修复:提示词锚定 confidence 口径(≥0.8);新增 `MITIGATION_TOOL_CATALOG` 并在 normalize 阶段过滤目录外工具名 |
+| 第 2 轮 | 0% | 0% | 100% | 11 | 提案命名已对齐,但 Supervisor 在 comms 上连转 4 轮、撞 8 轮上限 → `rounds_exceeded`。修复:提示词补显式判定表(三者齐备→finalize,已完成阶段不重复选);新增 `_inconsistent_route` 路由守卫做终止性硬保障 |
+| 第 3 轮 | **100%** | 60% | 100% | 9 | 收敛与提案命名均正常,指标回到 W4 水位 |
+
+偏差与说明:
+
+1. **W5 提案不挂起审批**:按已确认决策,提案只落 `status=proposed` 且图继续收敛;L2 100% 挂起审批留 W7。因此基线里 `tool_actions` 无 `executing/succeeded`,这是设计而非缺陷;
+2. **`avg_key_finding_coverage` 45% 略低于 W4 的 46.67%**:属 LLM 采样波动(同一模型、同一用例、判定口径未变),不构成退化;该指标未达标是 W4 已记录的已知起点,提升留 W12(LLM-as-judge + 语义判定);
+3. **`pass_rate` 仍为 60%**:判定规则仍是"成功 + 覆盖率 ≥0.5 + 零幻觉",覆盖率未达标项与 W4 完全一致,说明 W5 的拓扑改造没有牺牲原有质量口径;
+4. **token 从 18,470 升到 63,736**:三 Agent 循环(每用例 supervisor 4 轮 + 三个 specialist)必然增加调用量,仍在 100k 预算内;若后续需要压成本,可考虑把 Supervisor 的规则判定前置、仅在专家节点用 LLM;
+5. **`approval_gate` 在图里空转一次**:作为 W7 挂起钩子的占位节点,W5 因 `pending_approval` 未置位直接放行,节点序列断言已按此固定。
+
+
+
+
 

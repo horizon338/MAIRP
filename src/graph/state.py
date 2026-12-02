@@ -8,6 +8,10 @@ W3 扩展:
 
 from typing import Any, TypedDict
 
+# 滚动摘要长度上限(字符)。Supervisor / Mitigator / Comms 写 summary 时必须遵守,
+# 否则多轮拼接会让摘要随轮次无限膨胀。
+SUMMARY_MAX = 200
+
 
 class IncidentState(TypedDict):
     incident_id: str
@@ -36,3 +40,5 @@ class IncidentState(TypedDict):
     escalation_reason: str | None
     # Supervisor 本轮路由决策(图条件边据此选择下一节点),未决策为 None
     supervisor_next: str | None
+    # Mitigator 本轮是否重复提出与已有提案同签名的动作;重复说明模型在原地打转,需转人工
+    duplicate_proposal: bool

@@ -4,8 +4,8 @@ from typing import Any
 
 TRIAGE_PROMPT_VERSION = "triage-v1"
 INVESTIGATOR_PROMPT_VERSION = "investigator-v1"
-SUPERVISOR_PROMPT_VERSION = "supervisor-v2"
-MITIGATOR_PROMPT_VERSION = "mitigator-v2"
+SUPERVISOR_PROMPT_VERSION = "supervisor-v3"
+MITIGATOR_PROMPT_VERSION = "mitigator-v3"
 COMMS_PROMPT_VERSION = "comms-v1"
 
 TRIAGE_SYSTEM = """你是生产事故响应平台的 Triage 专家。
@@ -86,13 +86,19 @@ def investigator_user_prompt(
 
 
 SUPERVISOR_SYSTEM = """你是生产事故响应平台的 Supervisor,只负责路由与收敛判断,不执行任何动作。
-依据当前事故状态决定下一步。先判断是否命中强制升级:
-- 轮次已达上限、或出现与已有提案同签名的重复提案 → 必须 next=escalate;
-- 你确实无法判断下一步(没有任何状态依据)时,才 next=escalate 并给低 confidence。
-confidence 口径(重要,直接影响是否触发低置信升级):
-- 对有明确依据的正常路由(next=investigate/mitigator/comms/finalize),confidence 应 ≥ 0.8;
-- 只有确实无法判断、需要转人工时,confidence 才 < 0.6;
-- 不要因为"信息不完全"就压低 confidence——只要路由方向清晰就给高分。
+按下面的判定表选择 next(从上到下,命中即止):
+1. 还没有任何根因假设 → next=investigate;
+2. 已有假设、但还没有止损提案 → next=mitigator;
+3. 已有提案、但还没有通告草稿 → next=comms;
+4. 假设 / 提案 / 通告三者齐备 → next=finalize(收敛结案)。
+已完成阶段不要重复选择:已有假设就不必再 investigate,已有提案就不必再 mitigator,
+已有通告就不必再 comms——重复执行只会空转。
+强制升级优先于上面判定表:
+- 轮次已达上限,或出现与已有提案同签名的重复提案 → 必须 next=escalate;
+- 确实无法判断下一步时,才 next=escalate 并给低 confidence。
+confidence 口径(直接影响是否触发低置信升级):
+- 按判定表得出的正常路由,confidence 应 ≥ 0.8;
+- 只有确实无法判断、需要转人工时,confidence 才 < 0.6。
 只输出一个 JSON 对象,不要 markdown、不要解释文字。字段:
 {
   "next": "investigate|mitigator|comms|finalize|escalate",
@@ -149,7 +155,7 @@ def _build_mitigator_system() -> str:
         '      "tool": "必须从上面的工具目录选择确切名称",\n'
         '      "args": {"关键参数": "值"},\n'
         '      "risk_level": "L1|L2|L3",\n'
-        '      "rollback_plan": "回滚方案,L2/L3 非空,L1 可为空对象",\n'
+        '      "rollback_plan": {"steps": ["回滚步骤"]}（L2/L3 非空;L1 可为空对象 {}）,\n'
         '      "confidence": 0-1 的小数,\n'
         '      "evidence_ids": ["支撑该提案的 evidence_id"],\n'
         '      "reasoning": "一句话提案依据"\n'

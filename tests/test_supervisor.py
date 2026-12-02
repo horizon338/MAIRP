@@ -3,6 +3,7 @@
 from src.agents.supervisor import (
     SUMMARY_MAX,
     SupervisorDecision,
+    _inconsistent_route,
     _rolling_summary,
     _rules_decide,
     apply_escalation_overrides,
@@ -112,6 +113,40 @@ def test_rolling_summary_bounded_and_informative() -> None:
     assert "阶段" in summary
     assert "事实 1" in summary
     assert "假设 1" in summary
+
+
+def test_inconsistent_route_detects_completed_stage() -> None:
+    """LLM 重复选择已完成阶段必须被识别,否则会在上限前空转。"""
+    done = _state(
+        hypotheses=[{"text": "根因假设"}],
+        proposed_actions=[{"tool": "scale_db_pool", "args": {}}],
+        comms=[{"channel": "mock", "status": "draft"}],
+    )
+    assert _inconsistent_route("investigate", done)
+    assert _inconsistent_route("mitigator", done)
+    assert _inconsistent_route("comms", done)
+    # finalize / escalate 任何时候都不算不一致
+    assert _inconsistent_route("finalize", done) is None
+    assert _inconsistent_route("escalate", done) is None
+    # 未完成的阶段属于正常路由
+    empty = _state()
+    assert _inconsistent_route("investigate", empty) is None
+    assert _inconsistent_route("mitigator", _state(hypotheses=[{"text": "h"}])) is None
+    # 收敛条件未满足时选 finalize 属于提前结案,必须拦下
+    assert _inconsistent_route("finalize", _state(hypotheses=[{"text": "h"}]))
+
+
+async def test_duplicate_flag_escalates_before_finalize() -> None:
+    """Mitigator 标记重复提案后,即使三者齐备也必须升级人工(AC3)。"""
+    state = _state(
+        hypotheses=[{"text": "根因假设"}],
+        proposed_actions=[{"tool": "scale_db_pool", "args": {}}],
+        comms=[{"channel": "mock", "status": "draft"}],
+        duplicate_proposal=True,
+    )
+    decision = await decide_supervisor(state, rounds=3)
+    assert decision.next == "escalate"
+    assert decision.escalation_reason == "duplicate_proposal"
 
 
 async def test_decide_supervisor_converges_when_complete() -> None:

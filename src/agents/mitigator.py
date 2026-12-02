@@ -26,11 +26,9 @@ from src.agents.supervisor import _action_signature
 from src.db.audit import write_audit
 from src.db.models import ToolAction
 from src.db.session import SessionFactory
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
 
 AGENT = "agent:mitigator"
-ANALYZER_RULES = "rules-v1"
-ANALYZER_LLM = "llm"
 LLM_CALL_EVENT = "llm.call.completed"
 LLM_FALLBACK_EVENT = "llm.fallback"
 
@@ -133,7 +131,11 @@ def _normalize_llm_actions(data: dict[str, Any]) -> list[dict[str, Any]]:
         if risk not in RISK_LEVELS:
             risk = "L1"
         rollback = row.get("rollback_plan")
-        if not isinstance(rollback, dict):
+        # 模型可能把回滚方案写成字符串;统一收敛为 {"steps": [...]},否则整段内容会被丢弃
+        if isinstance(rollback, str):
+            text = rollback.strip()
+            rollback = {"steps": [text]} if text else {}
+        elif not isinstance(rollback, dict):
             rollback = {}
         # L2/L3 强制非空 rollback;L1 允许空
         if risk in {"L2", "L3"} and not rollback:
@@ -242,13 +244,17 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
                 await _audit_llm(incident_id, reason="模型未产出合法提案,降级 rules")
 
     # 赋稳定 action_id,并过滤掉 state 中已有的同签名提案(避免重复追加)
+    # 命中重复说明模型在原地打转,回写标记让 Supervisor 升级人工(AC3)
     existing_sigs = {_action_signature(a) for a in (state.get("proposed_actions") or [])}
+    duplicate_detected = False
     new_actions: list[dict[str, Any]] = []
     for action in candidates:
         action = _with_action_id(incident_id, action)
-        if _action_signature(action) in existing_sigs:
+        sig = _action_signature(action)
+        if sig in existing_sigs:
+            duplicate_detected = True
             continue
-        existing_sigs.add(_action_signature(action))
+        existing_sigs.add(sig)
         new_actions.append(action)
 
     if new_actions:
@@ -278,4 +284,8 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
         if new_actions
         else f"{state.get('summary', '')}无新增止损提案。"
     )
-    return {"proposed_actions": proposed, "summary": summary}
+    return {
+        "proposed_actions": proposed,
+        "summary": summary[:SUMMARY_MAX],
+        "duplicate_proposal": duplicate_detected,
+    }
