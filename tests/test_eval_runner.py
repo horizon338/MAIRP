@@ -91,7 +91,7 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
             assert str(persisted.incident_id) == incident_id
             assert persisted.verdict == row["verdict"]
             # agent_version 由提示词版本派生,提示词升版必须能反映出来
-            assert "triage-v1" in persisted.agent_version
+            assert "triage-v2" in persisted.agent_version
 
             # eval 事故必须回写结案状态,不能长期以 open 状态堆在事故表里
             incident = await session.get(Incident, UUID(incident_id))

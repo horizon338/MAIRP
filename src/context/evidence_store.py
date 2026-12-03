@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.context.redactor import redact_text
 from src.db.models import Artifact
 
 
@@ -50,8 +51,11 @@ async def record_artifact(
 
     同一事故内 (source, sha256) 相同的证据复用已有记录:节点在 checkpoint
     落盘前崩溃时会被重跑,幂等写入避免证据链出现重复行。
+
+    摘要进入上下文前统一脱敏;原始 raw 内容保留原样,便于溯源与重放。
     """
     digest = sha256_text(raw)
+    safe_summary = redact_text(summary)
     incident_uuid = UUID(str(incident_id))
     existing = (
         await session.execute(
@@ -69,7 +73,8 @@ async def record_artifact(
             evidence_id=str(existing.id),
             kind=existing.kind,
             source=existing.source or source,
-            summary=existing.summary or summary,
+            # 兼容 W6 之前写入的未脱敏摘要:幂等复用也要再脱敏一次
+            summary=redact_text(existing.summary) if existing.summary else safe_summary,
             sha256=existing.sha256 or digest,
         )
 
@@ -80,7 +85,7 @@ async def record_artifact(
             incident_id=incident_uuid,
             kind=kind,
             content_ref=f"mock://{source}#sha256={digest}",
-            summary=summary,
+            summary=safe_summary,
             source=source,
             sha256=digest,
             created_by=created_by,
@@ -91,7 +96,7 @@ async def record_artifact(
         evidence_id=str(evidence_id),
         kind=kind,
         source=source,
-        summary=summary,
+        summary=safe_summary,
         sha256=digest,
     )
 

@@ -23,6 +23,7 @@ from src.agents.prompts import (
     mitigator_user_prompt,
 )
 from src.agents.supervisor import _action_signature
+from src.context.briefer import build_brief
 from src.db.audit import write_audit
 from src.db.models import ToolAction
 from src.db.session import SessionFactory
@@ -226,9 +227,8 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
             response = await llm_client.complete_json(
                 system=MITIGATOR_SYSTEM,
                 user=mitigator_user_prompt(
-                    incident_summary=state.get("summary", ""),
+                    brief=build_brief(state, role="mitigator").text,
                     hypotheses=state.get("hypotheses", []) or [],
-                    evidence=state.get("evidence", []) or [],
                     triage=state.get("triage"),
                 ),
             )

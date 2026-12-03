@@ -11,7 +11,7 @@ from uuid import UUID
 from langgraph.types import Command, StateSnapshot
 
 from src.db.models import Incident
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
 from src.tools.mock_mcp.fixtures import DEFAULT_SCENARIO
 
 _thread_locks: dict[str, asyncio.Lock] = {}
@@ -69,7 +69,7 @@ def initial_state(incident: Incident, *, require_approval: bool = False) -> Inci
         # 审批要求随状态一起 checkpoint:进程重启后仍会进入闸门
         "pending_approval": {"required": True} if require_approval else None,
         "comms": [],
-        "summary": f"事故《{incident.title}》。",
+        "summary": f"事故《{incident.title}》。"[:SUMMARY_MAX],
         "rounds": 0,
         "scenario": scenario,
         "services": list(services),
@@ -78,6 +78,7 @@ def initial_state(incident: Incident, *, require_approval: bool = False) -> Inci
         "escalation_reason": None,
         "supervisor_next": None,
         "duplicate_proposal": False,
+        "investigation_exhausted": False,
     }
 
 

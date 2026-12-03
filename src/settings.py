@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     eval_max_rounds: int = 8
     supervisor_confidence_threshold: float = 0.6
 
+    # W6 上下文治理:每 Agent 每轮预算 / 每事故全局预算(token)
+    # 每轮超限由 briefer 压缩简报;全局超限由 Supervisor 强制 escalate 转人工
+    llm_round_token_budget: int = 8000
+    llm_incident_token_budget: int = 80000
+
 
 @lru_cache
 def get_settings() -> Settings:

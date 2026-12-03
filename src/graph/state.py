@@ -42,3 +42,6 @@ class IncidentState(TypedDict):
     supervisor_next: str | None
     # Mitigator 本轮是否重复提出与已有提案同签名的动作;重复说明模型在原地打转,需转人工
     duplicate_proposal: bool
+    # 调查是否已穷尽(由 Investigator 显式回写):没有任何 supported 假设时置 True。
+    # 与"假设已确认"并列构成 spec §3 的"调查收敛"前提,Supervisor 不自行推断。
+    investigation_exhausted: bool

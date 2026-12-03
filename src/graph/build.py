@@ -44,7 +44,7 @@ _NODES = {
     "escalate": escalate_node,
 }
 
-# supervisor 路由目标 → 图节点名的映射(next 非法时保守收敛)
+# supervisor 路由目标 → 图节点名的映射
 _ROUTE_MAP = {
     "investigate": "investigate",
     "mitigator": "mitigator",
@@ -55,7 +55,8 @@ _ROUTE_MAP = {
 
 
 def _supervisor_route(state: IncidentState) -> str:
-    return _ROUTE_MAP.get(state.get("supervisor_next"), "finalize")
+    # next 非法(损坏/旧 checkpoint)时 fail-closed 转人工,而非静默提前结案
+    return _ROUTE_MAP.get(state.get("supervisor_next"), "escalate")
 
 
 def build_incident_graph(checkpointer: AsyncPostgresSaver):

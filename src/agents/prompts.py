@@ -2,11 +2,11 @@
 
 from typing import Any
 
-TRIAGE_PROMPT_VERSION = "triage-v1"
-INVESTIGATOR_PROMPT_VERSION = "investigator-v1"
+TRIAGE_PROMPT_VERSION = "triage-v2"
+INVESTIGATOR_PROMPT_VERSION = "investigator-v2"
 SUPERVISOR_PROMPT_VERSION = "supervisor-v3"
-MITIGATOR_PROMPT_VERSION = "mitigator-v3"
-COMMS_PROMPT_VERSION = "comms-v1"
+MITIGATOR_PROMPT_VERSION = "mitigator-v4"
+COMMS_PROMPT_VERSION = "comms-v2"
 
 TRIAGE_SYSTEM = """你是生产事故响应平台的 Triage 专家。
 只依据用户给出的证据做分诊,禁止编造事实、证据 id 或服务名。
@@ -36,38 +36,25 @@ INVESTIGATOR_SYSTEM = """你是生产事故响应平台的根因调查专家。
 每个 fact / hypothesis 必须至少引用 1 个 evidence_id;证据不足用 open 并降低 confidence。"""
 
 
-def _format_evidence(evidence: list[dict[str, Any]]) -> str:
-    lines = []
-    for item in evidence:
-        lines.append(
-            f"- evidence_id={item['evidence_id']} kind={item['kind']} "
-            f"source={item['source']}: {item['summary']}"
-        )
-    return "\n".join(lines) or "- 暂无证据"
-
-
 def triage_user_prompt(
     *,
-    incident_summary: str,
+    brief: str,
     severity: int,
     services: list[str],
-    evidence: list[dict[str, Any]],
 ) -> str:
     return (
-        f"{incident_summary}\n"
         f"初始严重等级:SEV-{severity}\n"
         f"候选服务:{', '.join(services) or '未知'}\n"
-        f"证据:\n{_format_evidence(evidence)}\n"
+        f"{brief}\n"
         "请输出 JSON。"
     )
 
 
 def investigator_user_prompt(
     *,
-    incident_summary: str,
+    brief: str,
     triage: dict[str, Any] | None,
     services: list[str],
-    evidence: list[dict[str, Any]],
 ) -> str:
     triage_text = "无"
     if triage:
@@ -77,11 +64,7 @@ def investigator_user_prompt(
             f"影响面 {triage.get('impact_scope')}"
         )
     return (
-        f"{incident_summary}\n"
-        f"分诊结论:{triage_text}\n"
-        f"涉及服务:{', '.join(services) or '未知'}\n"
-        f"证据:\n{_format_evidence(evidence)}\n"
-        "请输出 JSON。"
+        f"分诊结论:{triage_text}\n涉及服务:{', '.join(services) or '未知'}\n{brief}\n请输出 JSON。"
     )
 
 
@@ -212,29 +195,21 @@ def supervisor_user_prompt(
 
 def mitigator_user_prompt(
     *,
-    incident_summary: str,
+    brief: str,
     hypotheses: list[dict[str, Any]],
-    evidence: list[dict[str, Any]],
     triage: dict[str, Any] | None,
 ) -> str:
     hyp = hypotheses[0].get("text", "") if hypotheses else "无主导假设"
     components = triage.get("suspected_components", []) if triage else []
-    return (
-        f"当前摘要:{incident_summary}\n"
-        f"主导假设:{hyp}\n疑似组件:{components or '未知'}\n"
-        f"证据:\n{_format_evidence(evidence)}\n"
-        "请提出止损提案 JSON。"
-    )
+    return f"主导假设:{hyp}\n疑似组件:{components or '未知'}\n{brief}\n请提出止损提案 JSON。"
 
 
 def comms_user_prompt(
     *,
-    incident_summary: str,
+    brief: str,
     triage: dict[str, Any] | None,
     proposed_actions: list[dict[str, Any]],
 ) -> str:
     sev = triage.get("recommended_severity") if triage else "?"
     actions = [a.get("tool", "") for a in proposed_actions] or ["暂未定损"]
-    return (
-        f"当前摘要:{incident_summary}\n等级:SEV-{sev} | 拟采取动作:{actions}\n请起草通告草稿 JSON。"
-    )
+    return f"等级:SEV-{sev} | 拟采取动作:{actions}\n{brief}\n请起草通告草稿 JSON。"

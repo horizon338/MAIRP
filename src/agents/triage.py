@@ -11,10 +11,11 @@ from typing import Any
 from src.agents.llm import LLMError, get_llm_client
 from src.agents.prompts import TRIAGE_PROMPT_VERSION, TRIAGE_SYSTEM, triage_user_prompt
 from src.agents.tool_io import capture_tool_result
+from src.context.briefer import build_brief
 from src.context.evidence_store import partition_claims
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
 from src.tools.client import MockMCPClient
 from src.tools.mock_mcp.fixtures import DEFAULT_SCENARIO, default_services
 
@@ -283,10 +284,9 @@ async def triage_incident(state: IncidentState) -> dict[str, Any]:
             response = await llm_client.complete_json(
                 system=TRIAGE_SYSTEM,
                 user=triage_user_prompt(
-                    incident_summary=state["summary"],
+                    brief=build_brief(state, role="triage", evidence=evidence).text,
                     severity=state["severity"],
                     services=services,
-                    evidence=evidence,
                 ),
             )
         except LLMError as exc:
@@ -360,5 +360,5 @@ async def triage_incident(state: IncidentState) -> dict[str, Any]:
     summary = (
         f"分诊完成({triage['analyzer']}):疑似 {components_text} 异常,"
         f"建议 SEV-{triage['recommended_severity']};{triage['impact_scope']}。"
-    )
+    )[:SUMMARY_MAX]
     return {"triage": triage, "facts": facts, "evidence": evidence, "summary": summary}

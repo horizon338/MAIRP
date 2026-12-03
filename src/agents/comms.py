@@ -8,6 +8,7 @@ from typing import Any
 
 from src.agents.llm import LLMError, get_llm_client
 from src.agents.prompts import COMMS_PROMPT_VERSION, COMMS_SYSTEM, comms_user_prompt
+from src.context.briefer import build_brief
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
 from src.graph.state import SUMMARY_MAX, IncidentState
@@ -107,7 +108,7 @@ async def draft_comms(state: IncidentState) -> dict[str, Any]:
             response = await llm_client.complete_json(
                 system=COMMS_SYSTEM,
                 user=comms_user_prompt(
-                    incident_summary=state.get("summary", ""),
+                    brief=build_brief(state, role="comms").text,
                     triage=state.get("triage"),
                     proposed_actions=state.get("proposed_actions", []) or [],
                 ),

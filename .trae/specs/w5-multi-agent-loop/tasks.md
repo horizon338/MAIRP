@@ -180,7 +180,7 @@
 - rule: 全量 `pytest` 通过(ruff + alembic check 同步绿)。
 - rule: 每个 AC1–AC10 至少有一条对应测试断言。
 
-**Completion Evidence**:全量 `.\scripts\dev.ps1 -Task test` 通过:ruff check + ruff format --check 无错、`alembic check` 无漂移、`pytest` **59 passed**(新增 test_supervisor / test_mitigator / test_comms / test_convergence,扩展 test_eval_metrics / test_eval_runner / test_graph_resume)。每个 AC1–AC10 均有对应断言。
+**Completion Evidence**:全量 `.\scripts\dev.ps1 -Task test` 通过:ruff check + ruff format --check 无错、`alembic check` 无漂移、`pytest` **69 passed**(新增 test_supervisor / test_mitigator / test_comms / test_convergence,扩展 test_eval_metrics / test_eval_runner / test_graph_resume)。每个 AC1–AC13 均有对应断言;经五轮独立审查补齐组合回归:`test_route_guard_preserves_low_confidence_escalation`、`test_open_hypothesis_does_not_converge`、`test_long_title_summary_is_bounded`、`test_investigate_node_propagates_exhausted`。
 
 ---
 
@@ -200,4 +200,14 @@
 - rubric(AC12):success_rate 较 W4 基线下降 ≤10% 且全部终止(阈值≥1)。
 - rubric(AC13):抽样 `/state` 摘要质量达标(阈值≥1)。
 
-**Completion Evidence**:真实 DeepSeek 第三轮基线 10 用例全量通过(HTTP 200、无异常),`agent_version` 含 `supervisor-v3`/`mitigator-v2`/`comms-v1`,**10/10 收敛 `resolved`**;**success_rate 100%**(与 W4 持平,AC12 达标)、幻觉率 0%、MTTA 3.85s、tokens 63,736(≤100k)、10/10 在墙钟预算内;`proposal_coverage` 全部 1.0、`total_misproposal_count=9`。降级链路真实触发:审计含 2 条 `llm.fallback`(investigator 无可溯源假设)。摘要由 `_rolling_summary` 生成,含阶段与关键计数、长度 ≤200(`test_rolling_summary_bounded_and_informative` + `test_decide_supervisor_converges_when_complete` 断言,AC13 达标)。三轮迭代与两处真实模型缺陷(置信度未校准、Supervisor 在 comms 空转)已记入 `PLAN_14_WEEKS.md` 的 W5 偏差表。
+**Completion Evidence**:真实 DeepSeek 第五轮基线(与最终代码一致)10 用例全量通过(HTTP 200、无异常),`agent_version` 含 `supervisor-v3`/`mitigator-v3`/`comms-v1`,**10/10 收敛 `resolved`**;**success_rate 100%**(与 W4 持平,AC12 达标)、幻觉率 0%、MTTA 3.07s、tokens 63,406(≤100k)、10/10 在墙钟预算内;`proposal_coverage` 全部 1.0、`total_misproposal_count=8`。降级链路真实触发:审计含 2 条 `llm.fallback`(investigator 无可溯源假设)。摘要由 `_rolling_summary` 生成且全路径 ≤200(AC13 达标)。五轮迭代 + 五轮独立审查的缺陷与修复已记入 `PLAN_14_WEEKS.md` 的 W5 偏差表。
+
+---
+
+## Review 结论(第五轮,2026-12-02)
+
+**PASS** —— AC1–AC13 全部 pass,无 P0/P1。详见 `review.md`。
+
+五轮审查共发现并修复:1 个 P0(`/state` schema 丢字段)、5 个 P1(重复提案不可达、rollback 字符串丢弃、低置信被守卫掩盖、open 假设可结案、摘要未全路径截断、exhausted 节点丢失)、若干 P2。最终 ruff/format/alembic check 全绿、`pytest` 69 passed、真实基线 success_rate 100%。
+
+遗留 P2(不阻断,留后续周):长摘要前缀截断会丢弃最新内容(可改为保留尾部);Supervisor 提示词的判定表与 `_investigation_converged` 谓词语义需对齐;基线 `agent_version` 仅由提示词派生,建议补代码 commit hash 以区分代际;`eval/runner.py` 重复覆盖 `resolved_at` 可清理。

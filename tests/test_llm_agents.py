@@ -147,7 +147,7 @@ async def test_triage_uses_llm_output_when_configured(
     triage = body["triage"]
     assert triage["analyzer"] == "llm"
     assert triage["model"] == "fake-model"
-    assert triage["prompt_version"] == "triage-v1"
+    assert triage["prompt_version"] == "triage-v2"
     assert triage["suspected_components"] == ["db"]
     assert triage["impact_scope"] == "LLM 影响面:api 大面积 5xx"
     assert any(fact["claim"].startswith("LLM 事实") for fact in body["facts"])
@@ -238,4 +238,4 @@ async def test_investigator_uses_llm_hypotheses_when_configured(
 
     calls = await _audit_events(incident_id, "llm.call.completed")
     assert calls[0]["agent"] == "investigator"
-    assert calls[0]["prompt_version"] == "investigator-v1"
+    assert calls[0]["prompt_version"] == "investigator-v2"

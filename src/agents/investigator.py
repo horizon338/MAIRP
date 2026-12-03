@@ -15,10 +15,14 @@ from src.agents.prompts import (
     investigator_user_prompt,
 )
 from src.agents.tool_io import capture_tool_result
+from src.context.briefer import build_brief
+from src.context.budget import fit_chars
 from src.context.evidence_store import partition_claims
+from src.context.retriever import RetrievedChunk, render_retrieved, retrieve
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
-from src.graph.state import IncidentState
+from src.graph.state import SUMMARY_MAX, IncidentState
+from src.settings import get_settings
 from src.tools.client import MockMCPClient
 from src.tools.mock_mcp.fixtures import DEFAULT_SCENARIO, default_services
 
@@ -27,7 +31,9 @@ ANALYZER_RULES = "rules-v1"
 ANALYZER_LLM = "llm"
 LLM_CALL_EVENT = "llm.call.completed"
 LLM_FALLBACK_EVENT = "llm.fallback"
+RETRIEVAL_EVENT = "context.retrieval.completed"
 CLAIM_REJECTED = "evidence.claim.rejected"
+RETRIEVAL_TOP_K = 3
 WINDOW_MINUTES = 15
 MAX_LOG_FACTS = 3
 
@@ -221,6 +227,42 @@ def _normalize_llm_investigation(
     return facts, hypotheses
 
 
+def _retrieval_query(state: IncidentState, log_messages: list[str]) -> str:
+    """检索查询:事故摘要 + 疑似组件 + 前几条日志,避免只拿摘要导致语义过泛。"""
+    triage = state.get("triage") or {}
+    parts = [
+        str(state.get("summary") or ""),
+        " ".join(str(item) for item in triage.get("suspected_components") or []),
+        " ".join(log_messages[:5]),
+    ]
+    return " ".join(part for part in parts if part).strip()
+
+
+async def _audit_retrieval(incident_id: str, chunks: list[RetrievedChunk]) -> None:
+    """检索只读且带 provenance;审计记录来源,便于回答"这个建议从哪来"。"""
+    async with SessionFactory() as session:
+        await write_audit(
+            session,
+            actor=AGENT,
+            event_type=RETRIEVAL_EVENT,
+            incident_id=incident_id,
+            detail={
+                "top_k": len(chunks),
+                "chunks": [
+                    {
+                        "chunk_id": chunk.chunk_id,
+                        "kind": chunk.kind,
+                        "source": chunk.source,
+                        "provenance": chunk.provenance,
+                        "score": chunk.score,
+                    }
+                    for chunk in chunks
+                ],
+            },
+        )
+        await session.commit()
+
+
 async def _validated(
     incident_id: str,
     facts: list[dict[str, Any]],
@@ -339,17 +381,33 @@ async def investigate_incident(state: IncidentState) -> dict[str, Any]:
     facts: list[dict[str, Any]] = []
     hypotheses: list[dict[str, Any]] = []
 
+    # 证据不足(规则没有任何 supported 假设)时,只读检索相似历史事故/runbook。
+    # 检索结果只进模型上下文与审计,不写入 incident 证据链,不改变收敛逻辑。
+    retrieved: list[RetrievedChunk] = []
+    if not any(item.get("status") == "supported" for item in candidate_rules_hypotheses):
+        retrieved = await retrieve(_retrieval_query(state, log_messages), top_k=RETRIEVAL_TOP_K)
+        await _audit_retrieval(incident_id, retrieved)
+
     llm_client = get_llm_client()
     if llm_client is not None and evidence:
         response = None
         try:
+            budget = get_settings().llm_round_token_budget
+            brief = build_brief(
+                state, role="investigator", evidence=evidence, max_tokens=budget
+            ).text
+            if retrieved:
+                # 检索文本与证据摘要共享同一轮预算,追加后再压一次,避免叠加超限
+                brief = fit_chars(
+                    f"{brief}\n相似历史检索(只读,仅供参考):\n{render_retrieved(retrieved)}",
+                    budget,
+                )
             response = await llm_client.complete_json(
                 system=INVESTIGATOR_SYSTEM,
                 user=investigator_user_prompt(
-                    incident_summary=state["summary"],
+                    brief=brief,
                     triage=state.get("triage"),
                     services=services,
-                    evidence=evidence,
                 ),
             )
         except LLMError as exc:
@@ -413,10 +471,14 @@ async def investigate_incident(state: IncidentState) -> dict[str, Any]:
     summary = (
         f"{state['summary']}调查完成:新增证据 {len(evidence)} 条,"
         f"事实 {len(facts)} 条,首要假设:{hypothesis_text}。"
-    )
+    )[:SUMMARY_MAX]
+    # 调查收敛前提之一:没有任何 supported 假设,说明本轮调查手段已穷尽。
+    # 必须显式回写,Supervisor 不自行推断——否则"仅有 open 假设"会被误判为可结案。
+    exhausted = not any(h.get("status") == "supported" for h in hypotheses)
     return {
         "facts": facts,
         "hypotheses": hypotheses,
         "evidence": evidence,
         "summary": summary,
+        "investigation_exhausted": exhausted,
     }

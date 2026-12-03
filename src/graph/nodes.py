@@ -95,6 +95,9 @@ async def investigate_node(state: IncidentState, config: RunnableConfig) -> dict
         "hypotheses": [*state.get("hypotheses", []), *outcome["hypotheses"]],
         "evidence": [*state.get("evidence", []), *outcome["evidence"]],
         "summary": outcome["summary"],
+        # 必须透传调查穷尽标记:Supervisor 的收敛谓词依赖它,
+        # 丢失会导致"调查已穷尽"路径无法 finalize,误走 rounds_exceeded(AC7)
+        "investigation_exhausted": outcome.get("investigation_exhausted", False),
     }
 
 
@@ -160,7 +163,7 @@ async def approval_gate(state: IncidentState, config: RunnableConfig) -> dict[st
         return {
             "phase": "communicating",
             "pending_approval": None,
-            "summary": f"{state['summary']} 人工决策:{decision}",
+            "summary": f"{state['summary']} 人工决策:{decision}"[:SUMMARY_MAX],
         }
 
     await _audit(state["incident_id"], "approval_gate", {"decision": "skipped"})

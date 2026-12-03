@@ -17,6 +17,8 @@ import sys
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from src.context.knowledge import sync_knowledge
+from src.db.session import SessionFactory
 from src.graph.checkpointer import setup_checkpoint_tables
 from src.settings import get_settings
 
@@ -98,15 +100,22 @@ def main() -> None:
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     settings = get_settings()
-    asyncio.run(
-        bootstrap(
+
+    async def _run() -> None:
+        await bootstrap(
             settings.admin_database_url,
             settings.app_db_user,
             settings.app_db_password,
             checkpoint_admin_url=settings.checkpoint_admin_database_url,
             checkpoint_schema=settings.checkpoint_schema,
         )
-    )
+        # W6:内置知识库按内容哈希幂等写入,供 pgvector 检索
+        async with SessionFactory() as session:
+            inserted = await sync_knowledge(session)
+            await session.commit()
+        print(f"knowledge chunks synced: +{inserted}")
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

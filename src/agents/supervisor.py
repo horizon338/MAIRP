@@ -11,7 +11,7 @@
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from src.agents.llm import LLMError, get_llm_client
@@ -20,6 +20,7 @@ from src.agents.prompts import (
     SUPERVISOR_SYSTEM,
     supervisor_user_prompt,
 )
+from src.context.budget import over_incident_budget, usage_for_incident
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
 from src.graph.state import SUMMARY_MAX, IncidentState
@@ -30,6 +31,7 @@ ANALYZER_RULES = "rules-v1"
 ANALYZER_LLM = "llm"
 LLM_CALL_EVENT = "llm.call.completed"
 LLM_FALLBACK_EVENT = "llm.fallback"
+BUDGET_EXCEEDED_EVENT = "token.budget.exceeded"
 
 VALID_NEXT = {"investigate", "mitigator", "comms", "finalize", "escalate"}
 PHASE_BY_NEXT = {
@@ -138,14 +140,24 @@ def _rolling_summary(state: IncidentState, decision: SupervisorDecision, rounds:
     return text[:SUMMARY_MAX]
 
 
+def _investigation_converged(state: IncidentState) -> bool:
+    """调查收敛谓词(spec §3):假设已确认(supported)或调查手段已穷尽。
+
+    exhausted 只能由 Investigator 显式回写,Supervisor 不自行推断;
+    手工构造的 open 假设没有该标记,因此不会被误判为可结案。
+    """
+    if state.get("investigation_exhausted"):
+        return True
+    return any(h.get("status") == "supported" for h in (state.get("hypotheses") or []))
+
+
 def _rules_decide(state: IncidentState) -> SupervisorDecision:
-    """确定性路由:无假设→调查;无提案→止损;无通告→通告;否则收敛。"""
-    hypotheses = state.get("hypotheses") or []
+    """确定性路由:调查未收敛→调查;无提案→止损;无通告→通告;否则收敛。"""
     proposed = state.get("proposed_actions") or []
     comms = state.get("comms") or []
-    if not hypotheses:
+    if not _investigation_converged(state):
         next_step = "investigate"
-        reasoning = "尚无根因假设,先执行调查"
+        reasoning = "调查未收敛(无 supported 假设且未穷尽),继续调查"
     elif not proposed:
         next_step = "mitigator"
         reasoning = "已有假设,生成止损提案"
@@ -154,7 +166,7 @@ def _rules_decide(state: IncidentState) -> SupervisorDecision:
         reasoning = "已有提案,起草通告草稿"
     else:
         next_step = "finalize"
-        reasoning = "调查/提案/通告齐备,收敛结案"
+        reasoning = "调查收敛且提案/通告齐备,收敛结案"
     return SupervisorDecision(
         next=next_step,
         confidence=0.9,
@@ -185,16 +197,16 @@ def _inconsistent_route(next_step: str, state: IncidentState) -> str | None:
 
     判定表已写进提示词,但模型仍可能重复选择已完成的 specialist,
     导致在上限前反复空转(实测曾在 comms 上连转 4 轮)。这里是终止性硬保障。
-    finalize 同样受约束:收敛要求假设 / 提案 / 通告三者齐备,提前结案属于不一致。
+    调查已收敛后不应再 investigate;finalize 要求调查收敛且三者齐备,提前结案属于不一致。
     """
-    if next_step == "investigate" and state.get("hypotheses"):
-        return "已有假设仍要求 investigate"
+    if next_step == "investigate" and _investigation_converged(state):
+        return "调查已收敛仍要求 investigate"
     if next_step == "mitigator" and state.get("proposed_actions"):
         return "已有提案仍要求 mitigator"
     if next_step == "comms" and state.get("comms"):
         return "已有通告仍要求 comms"
     if next_step == "finalize" and not (
-        state.get("hypotheses") and state.get("proposed_actions") and state.get("comms")
+        _investigation_converged(state) and state.get("proposed_actions") and state.get("comms")
     ):
         return "收敛条件未满足却要求 finalize"
     return None
@@ -232,12 +244,41 @@ async def _audit_llm_call(
         await session.commit()
 
 
+async def _audit_budget_exceeded(incident_id: str, used: int, budget: int) -> None:
+    """全局 token 预算熔断:写审计,便于成本复盘与告警。"""
+    async with SessionFactory() as session:
+        await write_audit(
+            session,
+            actor=AGENT,
+            event_type=BUDGET_EXCEEDED_EVENT,
+            incident_id=incident_id,
+            detail={"agent": "supervisor", "used_tokens": used, "budget_tokens": budget},
+        )
+        await session.commit()
+
+
 async def decide_supervisor(state: IncidentState, *, rounds: int) -> SupervisorDecision:
     """产出路由决策(已应用升级规则覆盖)。rounds 为本次自增后的值。"""
     incident_id = state["incident_id"]
     settings = get_settings()
     max_rounds = settings.eval_max_rounds
     threshold = settings.supervisor_confidence_threshold
+    incident_budget = settings.llm_incident_token_budget
+
+    # 全局预算熔断优先于模型判断:超限直接转人工,不再发起新的 LLM 调用
+    used = await usage_for_incident(incident_id)
+    if over_incident_budget(used, incident_budget):
+        await _audit_budget_exceeded(incident_id, used, incident_budget)
+        escalate = SupervisorDecision(
+            next="escalate",
+            confidence=1.0,
+            reasoning=f"事故 token 用量 {used} 达到全局预算 {incident_budget},转人工",
+            summary="",
+            analyzer=ANALYZER_RULES,
+            escalation_reason="token_budget_exceeded",
+        )
+        escalate.summary = _rolling_summary(state, escalate, rounds)
+        return escalate
 
     base = _rules_decide(state)
 
@@ -268,12 +309,21 @@ async def decide_supervisor(state: IncidentState, *, rounds: int) -> SupervisorD
             if candidate is not None:
                 guard = _inconsistent_route(candidate.next, state)
                 if guard is not None:
+                    # 守卫只改路由方向,不掩盖模型置信度:
+                    # 若直接换成 rules 的 0.9,低置信硬升级会被绕过(AC3)。
+                    # 保留模型 confidence,apply_escalation_overrides 仍能判低置信。
+                    candidate = replace(
+                        base,
+                        confidence=candidate.confidence,
+                        analyzer=ANALYZER_LLM,
+                        model=response.model,
+                    )
                     # 保留 token 记账,同时把被拦截的路由写进审计便于归因
                     await _audit_llm_call(incident_id, response, None, guard_reason=guard)
                 else:
                     candidate.model = response.model
-                    base = candidate
                     await _audit_llm_call(incident_id, response, None)
+                base = candidate
             else:
                 await _audit_llm_call(incident_id, response, "模型输出 next 非法,降级 rules")
 

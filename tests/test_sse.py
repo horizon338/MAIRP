@@ -57,7 +57,7 @@ def live_server() -> str:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                with open(err_path, encoding="ignore") as f:
+                with open(err_path, errors="ignore") as f:
                     stderr = f.read()
                 raise RuntimeError(f"uvicorn 启动失败: {stderr}")
             try:
@@ -71,7 +71,7 @@ def live_server() -> str:
                 proc.wait(timeout=5)
             except Exception:
                 proc.kill()
-            with open(err_path, encoding="ignore") as f:
+            with open(err_path, errors="ignore") as f:
                 stderr = f.read()
             raise RuntimeError(f"uvicorn 60 秒内未就绪\nstderr:\n{stderr}")
         yield base
