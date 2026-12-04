@@ -109,6 +109,12 @@ class ToolAction(Base):
 
 
 class Approval(Base):
+    """W7 审批单:pending → approved / rejected / terminated。
+
+    一个审批单对应一个待审动作(强制审批演示模式下动作可为空);
+    incident_id 用于按事故批量查询与超时扫描。
+    """
+
     __tablename__ = "approvals"
 
     id: Mapped[uuid.UUID] = mapped_column(UUIDPK, primary_key=True, default=uuid.uuid4)
@@ -116,14 +122,48 @@ class Approval(Base):
     action_id: Mapped[uuid.UUID | None] = mapped_column(
         UUIDPK, ForeignKey("tool_actions.id", ondelete="SET NULL"), nullable=True
     )
+    # W7:审批单归属事故;事故删除时级联清理审批与通知
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDPK, ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True
+    )
+    # W7:同一次挂起可能涉及多条动作,用 request_id 分组,回注时整组决策
+    request_id: Mapped[uuid.UUID | None] = mapped_column(UUIDPK, nullable=True)
     requested_by: Mapped[str | None] = mapped_column(Text)
+    requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     decided_by: Mapped[str | None] = mapped_column(Text)
     decision: Mapped[str | None] = mapped_column(String(16))
     edited_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     reason: Mapped[str | None] = mapped_column(Text)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    __table_args__ = (Index("ix_approvals_action_id", "action_id"),)
+    __table_args__ = (
+        Index("ix_approvals_action_id", "action_id"),
+        Index("ix_approvals_request_id", "request_id"),
+        Index("ix_approvals_incident_status", "incident_id", "status"),
+    )
+
+
+class Notification(Base):
+    """W7 mock IM 通知留痕:审批超时通知值班人等。"""
+
+    __tablename__ = "notifications"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUIDPK, primary_key=True, default=uuid.uuid4)
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDPK, ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, default="mock_im")
+    recipient: Mapped[str | None] = mapped_column(Text)
+    subject: Mapped[str | None] = mapped_column(Text)
+    body: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="sent")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (Index("ix_notifications_incident_id", "incident_id"),)
 
 
 class AuditLog(Base):

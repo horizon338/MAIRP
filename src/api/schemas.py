@@ -1,10 +1,10 @@
 """控制面 API 契约。"""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class IncidentCreate(BaseModel):
@@ -51,7 +51,48 @@ class RunState(BaseModel):
 
 
 class ResumeRequest(BaseModel):
-    decision: str = Field(description="approve / reject / 其它自定义决策")
+    """W7 三路审批 + 终止;edit 必须携带编辑内容。"""
+
+    decision: Literal["approve", "reject", "edit", "terminate"]
     approver: str | None = None
     comment: str | None = None
     edited: dict[str, Any] | None = None
+    request_id: str | None = None
+
+    @model_validator(mode="after")
+    def _require_edited_for_edit(self) -> "ResumeRequest":
+        if self.decision == "edit" and not self.edited:
+            raise ValueError("edit 决策必须提供 edited 内容")
+        return self
+
+
+class ApprovalRead(BaseModel):
+    """审批单只读视图。"""
+
+    id: UUID
+    request_id: UUID | None = None
+    action_id: UUID | None = None
+    status: str
+    requested_by: str | None = None
+    requested_at: datetime | None = None
+    expires_at: datetime | None = None
+    decided_by: str | None = None
+    decision: str | None = None
+    edited_payload: dict[str, Any] | None = None
+    reason: str | None = None
+    decided_at: datetime | None = None
+
+
+class ApprovalDecision(BaseModel):
+    """按动作 id 审批;与 README 的 approvals/{action_id} 路由对应。"""
+
+    decision: Literal["approve", "reject", "edit", "terminate"]
+    approver: str | None = None
+    comment: str | None = None
+    edited: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _require_edited_for_edit(self) -> "ApprovalDecision":
+        if self.decision == "edit" and not self.edited:
+            raise ValueError("edit 决策必须提供 edited 内容")
+        return self

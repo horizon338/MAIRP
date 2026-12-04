@@ -80,6 +80,12 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
         assert isinstance(metrics["misproposal_count"], int)
         assert metrics["misproposal_count"] >= 0
         assert "proposed_count" in metrics
+        # W7:回放中 L2 提案必须真实挂起,自动批准后才有执行
+        assert metrics["l2_proposal_count"] >= 1
+        assert metrics["approval_requested"] >= 1
+        assert metrics["approval_suspended"] is True
+        assert metrics["l2_suspend_rate"] == 1.0
+        assert metrics["executed_actions"] >= 1
 
         # 落库校验:eval_cases 已同步、eval_runs 有一条新记录
         async with SessionFactory() as session:
@@ -99,14 +105,14 @@ async def test_eval_endpoints_and_single_case_run(client: AsyncClient) -> None:
             assert incident.status == "resolved"
             assert incident.resolved_at is not None
 
-            # W5:Mitigator 在回放链路里确实落了 proposed 提案行
+            # W5:Mitigator 在回放链路里确实落了提案行;W7 自动批准后推进到 succeeded
             proposed = (
                 await session.execute(
                     select(func.count())
                     .select_from(ToolAction)
                     .where(
                         ToolAction.incident_id == UUID(incident_id),
-                        ToolAction.status == "proposed",
+                        ToolAction.status == "succeeded",
                     )
                 )
             ).scalar_one()

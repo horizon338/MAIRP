@@ -4,6 +4,7 @@ import re
 from uuid import UUID
 
 import pytest
+from helpers import analyze_and_approve
 from httpx import AsyncClient
 from sqlalchemy import select
 
@@ -142,7 +143,7 @@ async def test_triage_uses_llm_output_when_configured(
         }
 
     monkeypatch.setattr("src.agents.triage.get_llm_client", lambda: FakeLLM(factory))
-    body = (await client.post(f"/api/v1/incidents/{incident_id}/analyze")).json()
+    body = await analyze_and_approve(client, incident_id)
 
     triage = body["triage"]
     assert triage["analyzer"] == "llm"
@@ -179,7 +180,7 @@ async def test_triage_falls_back_when_llm_cites_unknown_evidence(
         }
 
     monkeypatch.setattr("src.agents.triage.get_llm_client", lambda: FakeLLM(factory))
-    body = (await client.post(f"/api/v1/incidents/{incident_id}/analyze")).json()
+    body = await analyze_and_approve(client, incident_id)
 
     assert body["triage"]["analyzer"] == "rules-v1"
     assert body["triage"]["impact_scope"] != "编造的影响面"
@@ -197,7 +198,7 @@ async def test_triage_falls_back_when_llm_raises(
         "src.agents.triage.get_llm_client",
         lambda: FakeLLM(error="upstream timeout"),
     )
-    body = (await client.post(f"/api/v1/incidents/{incident_id}/analyze")).json()
+    body = await analyze_and_approve(client, incident_id)
 
     assert body["triage"]["analyzer"] == "rules-v1"
     fallbacks = await _audit_events(incident_id, "llm.fallback")
@@ -230,7 +231,7 @@ async def test_investigator_uses_llm_hypotheses_when_configured(
         }
 
     monkeypatch.setattr("src.agents.investigator.get_llm_client", lambda: FakeLLM(factory))
-    body = (await client.post(f"/api/v1/incidents/{incident_id}/analyze")).json()
+    body = await analyze_and_approve(client, incident_id)
 
     assert body["triage"]["analyzer"] == "rules-v1"
     assert body["hypotheses"][0]["text"] == "LLM 根因:数据库连接池耗尽"

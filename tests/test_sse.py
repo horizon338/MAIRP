@@ -14,9 +14,9 @@ from uuid import UUID
 
 import httpx
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 
-from src.db.models import Incident
+from src.db.models import Artifact, Incident
 from src.db.session import SessionFactory
 
 
@@ -106,5 +106,50 @@ async def test_sse_stream_end_to_end(live_server: str) -> None:
     assert lines[1].startswith("data: ")
 
     async with SessionFactory() as session:
+        await session.execute(delete(Incident).where(Incident.id == UUID(incident_id)))
+        await session.commit()
+
+
+async def test_sse_pushes_approval_request_event(live_server: str) -> None:
+    """W7:分析挂起在审批闸门时,SSE 必须把 approval.requested 推给客户端。"""
+    async with httpx.AsyncClient(base_url=live_server, timeout=30) as client:
+        created = await client.post(
+            "/api/v1/incidents", json={"title": "SSE 审批用例", "severity": 2}
+        )
+        assert created.status_code == 201
+        incident_id = created.json()["id"]
+
+        async with client.stream("GET", f"/api/v1/incidents/{incident_id}/stream") as resp:
+            assert resp.status_code == 200
+            lines = resp.aiter_lines()
+            assert await anext(lines) == "event: connected"
+            assert (await anext(lines)).startswith("data: ")
+
+            run = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
+            assert run.status_code == 200
+            assert run.json()["interrupted"] is True
+
+            events: list[str] = []
+            async for line in lines:
+                if line.startswith("event: "):
+                    events.append(line.removeprefix("event: "))
+                if "approval.requested" in events:
+                    break
+            assert "approval.requested" in events
+
+    async with SessionFactory() as session:
+        await session.execute(
+            text("DELETE FROM langgraph.checkpoint_writes WHERE thread_id = :tid"),
+            {"tid": incident_id},
+        )
+        await session.execute(
+            text("DELETE FROM langgraph.checkpoint_blobs WHERE thread_id = :tid"),
+            {"tid": incident_id},
+        )
+        await session.execute(
+            text("DELETE FROM langgraph.checkpoints WHERE thread_id = :tid"),
+            {"tid": incident_id},
+        )
+        await session.execute(delete(Artifact).where(Artifact.incident_id == UUID(incident_id)))
         await session.execute(delete(Incident).where(Incident.id == UUID(incident_id)))
         await session.commit()

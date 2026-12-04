@@ -59,6 +59,20 @@ def _supervisor_route(state: IncidentState) -> str:
     return _ROUTE_MAP.get(state.get("supervisor_next"), "escalate")
 
 
+# W7:审批驳回/终止不回到 Supervisor 继续空转,直接进入升级节点
+_APPROVAL_ESCALATE_REASONS = {
+    "approval_rejected",
+    "approval_terminated",
+    "approval_timeout",
+}
+
+
+def _approval_route(state: IncidentState) -> str:
+    if state.get("escalation_reason") in _APPROVAL_ESCALATE_REASONS:
+        return "escalate"
+    return "supervisor"
+
+
 def build_incident_graph(checkpointer: AsyncPostgresSaver):
     builder = StateGraph(IncidentState)
     for name in NODE_NAMES:
@@ -71,7 +85,11 @@ def build_incident_graph(checkpointer: AsyncPostgresSaver):
 
     builder.add_edge("investigate", "supervisor")
     builder.add_edge("mitigator", "approval_gate")
-    builder.add_edge("approval_gate", "supervisor")
+    builder.add_conditional_edges(
+        "approval_gate",
+        _approval_route,
+        {"supervisor": "supervisor", "escalate": "escalate"},
+    )
     builder.add_edge("comms", "supervisor")
     builder.add_edge("finalize", END)
     builder.add_edge("escalate", END)

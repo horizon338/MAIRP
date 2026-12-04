@@ -32,6 +32,9 @@ from src.graph.state import SUMMARY_MAX, IncidentState
 AGENT = "agent:mitigator"
 LLM_CALL_EVENT = "llm.call.completed"
 LLM_FALLBACK_EVENT = "llm.fallback"
+PROPOSED_EVENT = "action.proposed"
+ANALYZER_RULES = "rules-v1"
+ANALYZER_LLM = "llm"
 
 RISK_LEVELS = {"L1": 1, "L2": 2, "L3": 3}
 DEFAULT_ROLLBACK = {"steps": ["反向执行原动作以恢复服务"]}
@@ -219,6 +222,8 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
     """生成提案 → 落 tool_actions(proposed) → 追加 state;不执行任何动作。"""
     incident_id = state["incident_id"]
     candidates = _rules_actions(state)
+    analyzer = ANALYZER_RULES
+    model: str | None = None
 
     llm_client = get_llm_client()
     if llm_client is not None:
@@ -240,6 +245,8 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
             await _audit_llm(incident_id, response=response)
             if llm_actions:
                 candidates = llm_actions
+                analyzer = ANALYZER_LLM
+                model = response.model
             else:
                 await _audit_llm(incident_id, reason="模型未产出合法提案,降级 rules")
 
@@ -261,6 +268,25 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
         async with SessionFactory() as session:
             for action in new_actions:
                 await _upsert_proposal(session, incident_id, action)
+            # W7 审计四段之一:提案(agent + prompt 版本 + 分析器),append-only
+            for action in new_actions:
+                await write_audit(
+                    session,
+                    actor=AGENT,
+                    event_type=PROPOSED_EVENT,
+                    incident_id=incident_id,
+                    detail={
+                        "action_id": action["action_id"],
+                        "tool": action["tool"],
+                        "args": action.get("args") or {},
+                        "risk_level": action.get("risk_level", "L1"),
+                        "rollback_plan": action.get("rollback_plan") or {},
+                        "agent": AGENT,
+                        "prompt_version": MITIGATOR_PROMPT_VERSION,
+                        "analyzer": analyzer,
+                        "model": model,
+                    },
+                )
             await session.commit()
 
     proposed = [

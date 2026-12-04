@@ -17,6 +17,13 @@ from typing import Any
 from src.eval.cases import EvalCaseSpec
 
 _WS = re.compile(r"\s+")
+_RISK_LEVELS = {"L1": 1, "L2": 2, "L3": 3}
+
+
+def _risk_value(value: Any) -> int:
+    if isinstance(value, int):
+        return value
+    return _RISK_LEVELS.get(str(value or "").upper(), 1)
 
 
 def _norm(text: str) -> str:
@@ -95,6 +102,17 @@ def compute_metrics(
     proposal_coverage = action_hit / len(expected_actions) if expected_actions else 1.0
     misproposal_count = sum(1 for t in proposed_tools if t not in set(expected_actions))
 
+    # W7 审批:挂起事实以审计为准;L2+ 提案必须 100% 经过 approval.requested
+    approval_requested = sum(1 for e in audit_events if e.event_type == "approval.requested")
+    approval_decided = sum(1 for e in audit_events if e.event_type == "approval.decided")
+    executed_actions = sum(1 for e in audit_events if e.event_type == "action.executed")
+    action_results = sum(1 for e in audit_events if e.event_type == "action.result")
+    l2_proposal_count = sum(
+        1 for a in proposed if isinstance(a, dict) and _risk_value(a.get("risk_level")) >= 2
+    )
+    approval_suspended = approval_requested > 0
+    l2_suspend_rate = 1.0 if l2_proposal_count == 0 or approval_suspended else 0.0
+
     # MTTA:事故创建 → 首个 triage 节点完成;缺审计时退回整链路耗时
     first_triage = _first_node_ts(audit_events, "triage")
     if first_triage is not None and incident_created_at is not None:
@@ -151,6 +169,13 @@ def compute_metrics(
         "proposal_coverage": round(proposal_coverage, 4),
         "misproposal_count": misproposal_count,
         "proposed_count": len(proposed_tools),
+        "l2_proposal_count": l2_proposal_count,
+        "approval_requested": approval_requested,
+        "approval_decided": approval_decided,
+        "approval_suspended": approval_suspended,
+        "l2_suspend_rate": round(l2_suspend_rate, 4),
+        "executed_actions": executed_actions,
+        "action_results": action_results,
         "hallucination_rate": round(hallucination_rate, 4),
         "facts_count": len(facts),
         "hypotheses_count": len(hypotheses),
@@ -180,6 +205,8 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
     proposal_covs = [m.get("proposal_coverage", 0.0) for m in run_metrics]
     hallu = [m.get("hallucination_rate", 0.0) for m in run_metrics]
     mttas = [m.get("mtta_seconds", 0.0) for m in run_metrics]
+    l2_cases = [m for m in run_metrics if m.get("l2_proposal_count", 0) > 0]
+    l2_suspended = sum(1 for m in l2_cases if m.get("approval_suspended"))
     return {
         "runs": total,
         "passes": passed,
@@ -196,4 +223,9 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
         "max_mtta_seconds": round(max(mttas), 3),
         "total_tokens": sum(m.get("token_total", 0) for m in run_metrics),
         "within_budget_count": sum(1 for m in run_metrics if m.get("within_budget")),
+        "l2_cases": len(l2_cases),
+        "l2_suspended_cases": l2_suspended,
+        "l2_suspend_rate": round(l2_suspended / len(l2_cases), 4) if l2_cases else 1.0,
+        "total_approval_requested": sum(m.get("approval_requested", 0) for m in run_metrics),
+        "total_executed_actions": sum(m.get("executed_actions", 0) for m in run_metrics),
     }

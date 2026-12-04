@@ -37,7 +37,8 @@ async def run_case(graph, case: EvalCaseSpec) -> dict[str, Any]:
         incident_created_at = incident.created_at
 
     started = time.monotonic()
-    snapshot = await advance(graph, incident)
+    # W7:审批挂起必须真实发生;回放由 eval 自动批准,否则基线会停在等待态
+    snapshot = await advance(graph, incident, auto_approve=True)
     elapsed = time.monotonic() - started
     state = state_summary(incident_id, snapshot)
 

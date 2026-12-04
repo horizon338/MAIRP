@@ -4,6 +4,7 @@ import asyncio
 from uuid import UUID
 
 import pytest
+from helpers import analyze_and_approve
 from httpx import AsyncClient
 from sqlalchemy import select
 
@@ -61,9 +62,7 @@ async def _load(incident_id: str) -> Incident:
 async def test_analyze_runs_all_nodes_once(client: AsyncClient, created_incidents: list) -> None:
     incident_id = await _create_incident(client, created_incidents)
 
-    run = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
-    assert run.status_code == 200
-    body = run.json()
+    body = await analyze_and_approve(client, incident_id)
     assert body["completed"] is True
     assert body["phase"] == "resolved"
     assert body["rounds"] == 4
@@ -73,9 +72,8 @@ async def test_analyze_runs_all_nodes_once(client: AsyncClient, created_incident
     assert events == EXPECTED_SEQUENCE
 
     # 幂等:已完成的事故再次 analyze 不重复执行节点
-    again = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
-    assert again.status_code == 200
-    assert again.json()["completed"] is True
+    again = await analyze_and_approve(client, incident_id)
+    assert again["completed"] is True
     assert [row["node"] for row in await _node_events(incident_id)] == events
 
 
@@ -117,16 +115,24 @@ async def test_resume_without_interrupt_returns_conflict(
 ) -> None:
     incident_id = await _create_incident(client, created_incidents, "W2 无中断")
 
+    # 未启动时没有 checkpoint,不能 resume
     resp = await client.post(
         f"/api/v1/incidents/{incident_id}/resume", json={"decision": "approve"}
     )
     assert resp.status_code == 409
 
+    # W7:L2 提案会挂起,首次 resume 成功
     await client.post(f"/api/v1/incidents/{incident_id}/analyze")
-    resp = await client.post(
+    resumed = await client.post(
         f"/api/v1/incidents/{incident_id}/resume", json={"decision": "approve"}
     )
-    assert resp.status_code == 409
+    assert resumed.status_code == 200
+
+    # 已完成后再 resume 没有待注入中断,返回 409
+    again = await client.post(
+        f"/api/v1/incidents/{incident_id}/resume", json={"decision": "approve"}
+    )
+    assert again.status_code == 409
 
 
 async def test_resume_with_new_checkpointer_does_not_redo_nodes(
@@ -189,7 +195,7 @@ async def test_cancelled_run_resumes_from_checkpoint(
 
     saver = await open_checkpointer()
     try:
-        resumed = await advance(build_incident_graph(saver), incident)
+        resumed = await advance(build_incident_graph(saver), incident, auto_approve=True)
         assert not resumed.next
         assert resumed.values["phase"] == "resolved"
     finally:
@@ -210,7 +216,14 @@ async def test_concurrent_analyze_executes_nodes_once(
         client.post(f"/api/v1/incidents/{incident_id}/analyze"),
     )
     assert [resp.status_code for resp in responses] == [200, 200]
-    assert all(resp.json()["completed"] for resp in responses)
+    # W7:两次 analyze 都停在审批闸门,节点只执行一次
+    assert all(resp.json()["interrupted"] for resp in responses)
+
+    resumed = await client.post(
+        f"/api/v1/incidents/{incident_id}/resume",
+        json={"decision": "approve", "approver": "tester"},
+    )
+    assert resumed.json()["completed"] is True
 
     events = [row["node"] for row in await _node_events(incident_id)]
     assert events == EXPECTED_SEQUENCE

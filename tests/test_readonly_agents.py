@@ -4,6 +4,7 @@ import hashlib
 from uuid import UUID, uuid4
 
 import pytest
+from helpers import analyze_and_approve
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
@@ -67,9 +68,7 @@ async def test_triage_and_investigator_build_traceable_evidence_chain(
         title="API 大面积 5xx",
     )
 
-    run = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
-    assert run.status_code == 200
-    body = run.json()
+    body = await analyze_and_approve(client, incident_id)
     assert body["completed"] is True
     assert body["phase"] == "resolved"
 
@@ -110,8 +109,8 @@ async def test_triage_and_investigator_build_traceable_evidence_chain(
     assert state.json()["triage"]["suspected_components"] == ["db", "api"]
 
     # 幂等:再次 analyze 不会重复产证据
-    again = await client.post(f"/api/v1/incidents/{incident_id}/analyze")
-    assert again.json()["completed"] is True
+    again = await analyze_and_approve(client, incident_id)
+    assert again["completed"] is True
     async with SessionFactory() as session:
         count = await session.scalar(
             select(func.count())
@@ -156,7 +155,7 @@ async def test_rules_follow_fixture_signals_not_scenario_name(
         title="搜索接口变慢",
     )
 
-    body = (await client.post(f"/api/v1/incidents/{incident_id}/analyze")).json()
+    body = await analyze_and_approve(client, incident_id)
     assert body["triage"]["suspected_components"] == ["api"]
     assert body["triage"]["recommended_severity"] == 3
     assert any("CPU" in item["text"] for item in body["hypotheses"])

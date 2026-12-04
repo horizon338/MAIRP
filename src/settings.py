@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     llm_round_token_budget: int = 8000
     llm_incident_token_budget: int = 80000
 
+    # W7 HITL:审批超时自动驳回、后台扫描间隔、值班人(mock IM 收件人)
+    approval_timeout_sec: float = 900.0
+    approval_sweep_interval_sec: float = 5.0
+    oncall_recipient: str = "oncall"
+
 
 @lru_cache
 def get_settings() -> Settings:

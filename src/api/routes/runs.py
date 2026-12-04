@@ -77,3 +77,48 @@ async def get_run_state(
     graph = await get_graph()
     snapshot = await graph.aget_state(thread_config(incident_id))
     return RunState(**state_summary(incident_id, snapshot))
+
+
+@router.post("/pause", response_model=RunState)
+async def pause_incident(incident_id: UUID, session: SessionDep) -> RunState:
+    """暂停只发生在审批安全点:已挂起幂等返回,执行中不可抢占。"""
+    await get_incident_or_404(session, incident_id)
+    graph = await get_graph()
+    snapshot = await graph.aget_state(thread_config(incident_id))
+    if snapshot.interrupts:
+        return RunState(**state_summary(incident_id, snapshot))
+    if not snapshot.values:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="事故尚未启动分析")
+    if not snapshot.next:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="事故分析已结束,无法暂停")
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="图正在执行节点,只能在审批安全点暂停",
+    )
+
+
+@router.post("/terminate", response_model=RunState)
+async def terminate_incident(incident_id: UUID, session: SessionDep) -> RunState:
+    """终止并转人工:等待审批时以 terminate 回注;已完成幂等返回。"""
+    await get_incident_or_404(session, incident_id)
+    graph = await get_graph()
+    snapshot = await graph.aget_state(thread_config(incident_id))
+    if not snapshot.values:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="事故尚未启动分析")
+    if not snapshot.interrupts and snapshot.next:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="图正在执行节点,只能在审批安全点终止",
+        )
+    if snapshot.interrupts:
+        try:
+            snapshot = await submit_resume(
+                graph,
+                incident_id,
+                {"decision": "terminate", "approver": "console", "comment": "人工终止并接管"},
+            )
+        except (GraphNotStarted, NoPendingInterrupt) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=f"当前无法终止:{exc}"
+            ) from exc
+    return RunState(**state_summary(incident_id, snapshot))

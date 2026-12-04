@@ -2,6 +2,7 @@
 
 from uuid import UUID
 
+from helpers import analyze_and_approve
 from sqlalchemy import func, select
 
 from src.db.models import AuditLog, Incident, ToolAction
@@ -46,10 +47,10 @@ async def test_normal_run_converges_and_writes_resolved(client, created_incident
     incident = await _create_incident(client, created_incidents)
     saver = await open_checkpointer()
     try:
-        res = await advance(build_incident_graph(saver), incident)
+        # W7:L2 提案会真实挂起,自动批准仍经过 interrupt,节点序列不变
+        res = await advance(build_incident_graph(saver), incident, auto_approve=True)
     finally:
         await close_checkpointer(saver)
-
     assert res.values["phase"] == "resolved"
     assert res.values["escalation_reason"] is None
     assert res.values["proposed_actions"]
@@ -66,10 +67,11 @@ async def test_normal_run_converges_and_writes_resolved(client, created_incident
                 .select_from(ToolAction)
                 .where(
                     ToolAction.incident_id == UUID(str(incident.id)),
-                    ToolAction.status == "proposed",
+                    ToolAction.status == "succeeded",
                 )
             )
         ).scalar_one()
+        # W7:审批通过后 mock 执行器把动作推进到 succeeded
         assert proposed >= 1
 
         # AC1:节点序列必须符合拓扑(启用 EXPECTED_SEQUENCE,不再做死常量)
@@ -115,8 +117,8 @@ async def test_long_title_summary_is_bounded(client, created_incidents) -> None:
 async def test_state_endpoint_exposes_w5_fields(client, created_incidents) -> None:
     """AC10:/state 必须真的返回提案与通告,而不是被 schema 静默丢弃。"""
     incident = await _create_incident(client, created_incidents)
-    run = await client.post(f"/api/v1/incidents/{incident.id}/analyze")
-    assert run.status_code == 200
+    run = await analyze_and_approve(client, incident.id)
+    assert run["completed"] is True
 
     state = (await client.get(f"/api/v1/incidents/{incident.id}/state")).json()
     assert state["rounds"] == 4

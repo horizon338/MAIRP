@@ -542,6 +542,38 @@
 4. **`pass_rate` / 覆盖率仍未达标**:判定口径沿用 W4 子串命中,与 W6 上下文治理无因果关系,提升留给 W12(LLM-as-judge + 语义判定);
 5. **墙钟离群**:本轮 `case-001` 单次耗时 131.4s(同一用例上一轮 3.4s),是远程模型延迟抖动,不涉及 W6 代码路径。
 
+### W7 HITL 审批链路(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| 真实挂起 | `approval_gate` 对每个 L2+ 提案创建审批单并 `interrupt`;挂起要求先落库再中断,重启后 checkpoint 仍停在闸门 | src/graph/nodes.py、src/approvals/service.py |
+| 三路决策 | approve / reject / edit,统一经 `Command(resume)` 回注;`decide_approval` 行锁保证只决定一次、幂等返回 | src/approvals/service.py、src/api/routes/approvals.py |
+| 编辑生效 | edit 用提交的 `args` 覆盖动作参数后批准,落 `edited_payload` 审计;执行器使用编辑后参数 | src/approvals/service.py、src/approvals/executor.py |
+| mock 执行 | 只执行 `status=approved` 的动作,状态机 `approved→executing→succeeded`,写执行/结果审计 | src/approvals/executor.py |
+| 超时升级 | 后台 sweeper 扫描过期 pending 审批,原子驳回 + mock IM 通知值班人 + 回注 reject → 升级人工 | src/approvals/sweeper.py、src/approvals/notifier.py |
+| 审计四段 | 提案(`action.proposed`,含 agent + prompt 版本 + analyzer)/ 审批(`approval.decided`,含审批人 + 编辑内容)/ 执行(`action.executed`)/ 结果(`action.result`),全部 append-only | src/agents/mitigator.py、src/approvals/* |
+| pause / resume / terminate | `/pause` 仅在审批安全点生效、幂等;`/resume` 决策限定三路 + terminate;`/terminate` 回注 terminate 并转人工;执行中/已结束返回 409 | src/api/routes/runs.py |
+| SSE 推送 | 基于 `audit_log` 增量轮询,推送 `approval.requested` / `approval.decided` / `action.executed` / `action.result` 等事件,空闲发心跳 | src/api/sse.py |
+| 数据模型 | `approvals` 增加 `incident_id`/`request_id`/`requested_at`/`expires_at`/`status`;新增 `notifications` 表 | src/db/models.py、0007_hitl_approvals.py |
+| 配置 | `approval_timeout_sec` / `approval_sweep_interval_sec` / `oncall_recipient`;lifespan 启动/停止 sweeper | src/settings.py、src/api/main.py |
+| 测评适配 | eval 回放遇 interrupt 真实挂起后以 `eval:auto-approver` 自动批准;指标新增 `l2_suspend_rate`/`approval_requested`/`executed_actions` 等 | src/eval/runner.py、src/eval/metrics.py、src/eval/report.py |
+
+验收证据:
+
+- `.\scripts\dev.ps1 -Task test`:**113 passed**(migrate + bootstrap + alembic check + ruff + pytest 全绿);
+- 新增测试:`tests/test_approvals.py`(8 用例:三路决策、编辑生效、驳回/终止升级、审计链还原、pause 边界、参数校验)、`tests/test_approval_timeout.py`(2 用例:超时驳回+通知+升级、未过期不扫)、`tests/test_sse.py` 扩展审批事件推送(真实 uvicorn);
+- curl 端到端(本地 8010,rules 模式):创建事故 → analyze 在 `approval_gate` 挂起(actions=1, risk=2, request_id 落库)→ `POST /approvals/{action_id}` approve → phase=resolved,审计链按序还原 `action.proposed → approval.requested → approval.decided(approve) → action.executed → action.result`;
+- 真实验证:同一事故审计可见四段齐全,`tool_actions` 状态推进到 `succeeded`、`executed_by=executor:mock`;
+- 基线(`uv run python -m src.eval --all`,DeepSeek 真实模型):**10/10 resolved(success_rate 100%)**,幻觉率 0%,tokens 65,399;**L2 提案挂起率 100%**(l2_cases=10、l2_suspend_rate=1.0、total_approval_requested=10),共执行 18 条已批准动作。
+
+偏差与说明:
+
+1. **执行层用 mock**:`executor.py` 是确定性 mock 执行器,动作不落真实副作用、状态推进到 `succeeded`;真实沙箱执行 + 短时凭证 + 失败回滚按计划留到 W10;
+2. **pause 不可抢占**:LangGraph 节点执行中无法中断,`/pause` 只在审批安全点(已挂起)幂等返回,执行中返回 409;该约束已在 spec 显式声明,真实运行中挂起发生在每个 L2 提案,覆盖主要需要;
+3. **回放自动批准**:eval runner 为避免基线卡在等待态,在 interrupt 后以 `eval:auto-approver` 自动批准——挂起事实仍真实发生并写审计,挂起率由 `approval.requested` 统计,不绕过 interrupt;
+4. **通知为 mock IM**:写 `notifications` 表 + `notification.sent` 审计留痕,不接真实 IM;W11 接 Slack 时替换投递实现,契约不变;
+5. **pass_rate / 覆盖率未变**:W7 不改判定口径,沿用 W4 子串命中,提升留给 W12;W7 红线指标(L2 挂起率、审计完整性、超时升级)全部达标。
+
 
 
 

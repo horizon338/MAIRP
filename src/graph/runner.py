@@ -82,21 +82,48 @@ def initial_state(incident: Incident, *, require_approval: bool = False) -> Inci
     }
 
 
+AUTO_APPROVER = "eval:auto-approver"
+AUTO_APPROVE_COMMENT = "回放/测试自动批准(仍经过 interrupt 挂起)"
+
+
+async def _auto_resume(graph, config: dict[str, Any], snapshot: StateSnapshot) -> StateSnapshot:
+    """仅回放/测试使用:逐次挂起后自动批准,挂起事实仍留在审计里。"""
+    for _ in range(10):
+        if not snapshot.interrupts:
+            return snapshot
+        await graph.ainvoke(
+            Command(
+                resume={
+                    "decision": "approve",
+                    "approver": AUTO_APPROVER,
+                    "comment": AUTO_APPROVE_COMMENT,
+                }
+            ),
+            config=config,
+        )
+        snapshot = await graph.aget_state(config)
+    return snapshot
+
+
 async def advance(
     graph,
     incident: Incident,
     *,
     require_approval: bool = False,
     node_delay_ms: int = 0,
+    auto_approve: bool = False,
 ) -> StateSnapshot:
-    """启动或续跑;已完成/等待审批时直接返回当前快照,不重复执行节点。"""
+    """启动或续跑;已完成/等待审批时直接返回当前快照,不重复执行节点。
+
+    `auto_approve` 仅供回放与测试:审批挂起仍然发生,只是随后自动批准。
+    """
     async with _thread_lock(incident.id):
         config = thread_config(incident.id, node_delay_ms=node_delay_ms)
         snapshot = await graph.aget_state(config)
 
         if snapshot.values:
             if snapshot.interrupts or not snapshot.next:
-                return snapshot
+                return await _auto_resume(graph, config, snapshot) if auto_approve else snapshot
             # 进程被杀后恢复:输入为 None,从最近 checkpoint 继续
             await graph.ainvoke(None, config=config)
         else:
@@ -104,7 +131,8 @@ async def advance(
                 initial_state(incident, require_approval=require_approval), config=config
             )
 
-        return await graph.aget_state(config)
+        snapshot = await graph.aget_state(config)
+        return await _auto_resume(graph, config, snapshot) if auto_approve else snapshot
 
 
 async def submit_resume(

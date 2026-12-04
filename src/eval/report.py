@@ -50,6 +50,10 @@ _REFERENCE = (
     "total_misproposal_count",
     "min_key_finding_coverage",
     "within_budget_count",
+    "l2_cases",
+    "l2_suspend_rate",
+    "total_approval_requested",
+    "total_executed_actions",
 )
 
 
