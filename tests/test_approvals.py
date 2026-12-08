@@ -8,8 +8,8 @@ from sqlalchemy import select
 from src.approvals.service import decide_approval
 from src.db.models import Approval, AuditLog, Incident, ToolAction
 from src.db.session import SessionFactory
-from src.graph.runner import submit_resume
 from src.graph.runtime import get_graph
+from src.graph.runner import submit_resume
 
 
 async def _create(client: AsyncClient, created: list, title: str = "W7 审批用例") -> str:
@@ -239,9 +239,7 @@ async def test_approve_crash_then_recover_executes_action(
 
     # 恢复:再次 resume(进程重启后人工/系统触发)
     graph = await get_graph()
-    snap = await submit_resume(
-        graph, incident_id, {"decision": "approve", "approver": "probe:recover"}
-    )
+    snap = await submit_resume(graph, incident_id, {"decision": "approve", "approver": "probe:recover"})
     assert not snap.interrupts, "恢复后不应再次挂起"
 
     recovered = await _action(incident_id, action_id)

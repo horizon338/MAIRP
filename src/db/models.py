@@ -229,3 +229,37 @@ class EvalRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (Index("ix_eval_runs_case_id", "case_id"),)
+
+
+class PolicyControl(Base):
+    """W8 全局 kill switch:单行表(id=1),一键停止所有非只读动作。"""
+
+    __tablename__ = "policy_controls"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kill_switch: Mapped[bool] = mapped_column(
+        __import__("sqlalchemy").Boolean, nullable=False, default=False
+    )
+    kill_reason: Mapped[str | None] = mapped_column(Text)
+    killed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    killed_by: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ActionRateLimit(Base):
+    """W8 动作限额记录:每次非只读动作写一行,滑动窗口计数。"""
+
+    __tablename__ = "action_rate_limits"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUIDPK, primary_key=True, default=uuid.uuid4)
+    incident_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDPK, ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True
+    )
+    tool: Mapped[str | None] = mapped_column(String(128))
+    risk_level: Mapped[int | None] = mapped_column(SmallInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_action_rate_limits_incident_created", "incident_id", "created_at"),
+        Index("ix_action_rate_limits_created", "created_at"),
+    )

@@ -64,13 +64,19 @@ async def insert_eval_run(
     prompt_version: str | None,
     metrics: dict[str, Any],
     verdict: str,
+    policy_version: str | None = None,
 ) -> EvalRun:
+    # W8:策略版本默认从全局策略引擎读取,调用方可覆盖
+    if policy_version is None:
+        from src.policy.engine import get_policy
+
+        policy_version = get_policy().version
     run = EvalRun(
         case_id=case_id,
         incident_id=incident_id,
         agent_version=AGENT_VERSION,
         prompt_version=prompt_version,
-        policy_version=None,
+        policy_version=policy_version,
         metrics=metrics,
         verdict=verdict,
     )

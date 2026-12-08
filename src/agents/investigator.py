@@ -23,7 +23,7 @@ from src.db.audit import write_audit
 from src.db.session import SessionFactory
 from src.graph.state import SUMMARY_MAX, IncidentState
 from src.settings import get_settings
-from src.tools.client import MockMCPClient
+from src.tools.http_client import get_mcp_client
 from src.tools.mock_mcp.fixtures import DEFAULT_SCENARIO, default_services
 
 AGENT = "agent:investigator"
@@ -307,7 +307,7 @@ async def investigate_incident(state: IncidentState) -> dict[str, Any]:
     slowest_duration = -1
 
     # 第一阶段:只读工具 + 证据落库
-    async with MockMCPClient() as client, SessionFactory() as session:
+    async with get_mcp_client() as client, SessionFactory() as session:
         for service in log_targets:
             result = await client.call(
                 "search_logs",

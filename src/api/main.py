@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 from src.api.routes import approvals as approval_routes
 from src.api.routes import eval as eval_routes
-from src.api.routes import incidents, runs, webhooks
+from src.api.routes import incidents, policy, runs, webhooks
 from src.approvals.sweeper import approval_sweeper_loop
 from src.db.session import engine
 from src.graph.runtime import dispose_graph, get_graph
@@ -37,6 +37,7 @@ app.include_router(runs.router, prefix="/api/v1")
 app.include_router(approval_routes.router, prefix="/api/v1")
 app.include_router(webhooks.router, prefix="/api/v1")
 app.include_router(eval_routes.router, prefix="/api/v1")
+app.include_router(policy.router, prefix="/api/v1")
 
 
 @app.get("/healthz", tags=["ops"])

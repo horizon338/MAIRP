@@ -28,6 +28,13 @@ from src.db.audit import write_audit
 from src.db.models import ToolAction
 from src.db.session import SessionFactory
 from src.graph.state import SUMMARY_MAX, IncidentState
+from src.policy import registry
+from src.policy.controls import audit_rate_limited, check_rate_limit, lock_policy_control
+from src.policy.engine import evaluate, get_policy
+from src.settings import get_settings
+
+POLICY_DENIED_EVENT = "policy.denied"
+POLICY_RATE_LIMITED_EVENT = "policy.rate_limited"
 
 AGENT = "agent:mitigator"
 LLM_CALL_EVENT = "llm.call.completed"
@@ -119,7 +126,11 @@ def _rules_actions(state: IncidentState) -> list[dict[str, Any]]:
 
 
 def _normalize_llm_actions(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """收敛模型输出到契约;L2/L3 强制非空 rollback_plan。"""
+    """收敛模型输出到契约;风险等级以注册表为权威来源,LLM 自报值仅作参考。
+
+    目录外工具统一保留给策略引擎拒绝并写安全审计;最终仍不会进入提案。
+    风险等级只信注册表,LLM 不能通过自报低等级绕过审批。
+    """
     actions: list[dict[str, Any]] = []
     for row in data.get("actions") or []:
         if not isinstance(row, dict):
@@ -128,12 +139,28 @@ def _normalize_llm_actions(data: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(tool, str) or not tool.strip():
             continue
         tool = tool.strip()
-        # 只接受目录内的工具名;模型发明的工具名直接丢弃,避免污染 state 与误提率指标
+        # 显式禁止与未注册工具都交给 evaluate() 拒绝,保留越权安全审计
         if tool not in MITIGATION_TOOL_CATALOG:
+            actions.append(
+                {
+                    "tool": tool,
+                    "args": row.get("args") if isinstance(row.get("args"), dict) else {},
+                    "risk_level": "L3",
+                    "rollback_plan": {},
+                    "confidence": 0.0,
+                    "evidence_ids": [],
+                    "reasoning": "模型尝试越权(禁止或未注册工具)",
+                }
+            )
             continue
-        risk = str(row.get("risk_level") or "L1").upper()
-        if risk not in RISK_LEVELS:
-            risk = "L1"
+        # P0-1:风险等级以注册表为权威来源,LLM 自报值仅作参考
+        reg_level = registry.risk_level(tool)
+        if reg_level is not None:
+            risk = f"L{reg_level}"
+        else:
+            risk = str(row.get("risk_level") or "L1").upper()
+            if risk not in RISK_LEVELS:
+                risk = "L1"
         rollback = row.get("rollback_plan")
         # 模型可能把回滚方案写成字符串;统一收敛为 {"steps": [...]},否则整段内容会被丢弃
         if isinstance(rollback, str):
@@ -264,12 +291,69 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
         existing_sigs.add(sig)
         new_actions.append(action)
 
+    # W8 策略前置:禁止动作/kill switch/限额在提案阶段即拒绝,不进 tool_actions。
+    # 控制行锁与提案、拒绝审计同事务提交,保证 kill 与动作落库具有明确先后关系。
+    severity = state.get("severity") or 2
+    policy = get_policy()
+    sev_cfg = policy.severity_overrides.get(severity, {})
+    max_inc = sev_cfg.get("max_actions_per_incident_hour", policy.max_actions_per_incident_hour)
+    max_glb = sev_cfg.get("max_actions_global_hour", policy.max_actions_global_hour)
+    environment = get_settings().policy_environment
+    allowed_actions: list[dict[str, Any]] = []
     if new_actions:
         async with SessionFactory() as session:
+            killed = await lock_policy_control(session)
+            rate = await check_rate_limit(
+                session, incident_id, max_per_incident=max_inc, max_global=max_glb
+            )
+            reserved = 0
             for action in new_actions:
+                tool_name = action["tool"]
+                # 同批动作逐个预留额度,避免 19/20 时两个动作一起放行到 21
+                rate_exceeded = (
+                    rate["incident_count"] + reserved >= max_inc
+                    or rate["global_count"] + reserved >= max_glb
+                )
+                verdict = evaluate(
+                    tool_name,
+                    severity=severity,
+                    environment=environment,
+                    killed=killed,
+                    rate_limit_exceeded=rate_exceeded,
+                )
+                if not verdict.allowed:
+                    await write_audit(
+                        session,
+                        actor="policy:engine",
+                        event_type=POLICY_DENIED_EVENT,
+                        incident_id=incident_id,
+                        detail={
+                            "tool": tool_name,
+                            "reason": verdict.reason,
+                            "severity": severity,
+                            "agent": AGENT,
+                        },
+                    )
+                    if rate_exceeded and not killed and not registry.is_forbidden(tool_name):
+                        await audit_rate_limited(
+                            session,
+                            incident_id,
+                            tool=tool_name,
+                            incident_count=rate["incident_count"] + reserved,
+                            global_count=rate["global_count"] + reserved,
+                        )
+                    continue
+                # 需要审批的动作 risk_level 至少为 L2,保证 W7 审批查询不可绕过
+                if verdict.requires_approval:
+                    action["risk_level"] = f"L{max(2, verdict.effective_risk_level)}"
+                allowed_actions.append(action)
+                if (registry.risk_level(tool_name) or 0) > 0:
+                    reserved += 1
+
+            for action in allowed_actions:
                 await _upsert_proposal(session, incident_id, action)
             # W7 审计四段之一:提案(agent + prompt 版本 + 分析器),append-only
-            for action in new_actions:
+            for action in allowed_actions:
                 await write_audit(
                     session,
                     actor=AGENT,
@@ -288,6 +372,7 @@ async def mitigate_incident(state: IncidentState) -> dict[str, Any]:
                     },
                 )
             await session.commit()
+    new_actions = allowed_actions
 
     proposed = [
         {

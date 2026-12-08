@@ -170,14 +170,14 @@ def test_normalize_enforces_l2_l3_rollback_nonempty() -> None:
             },
             # 目录内的 L1,无 rollback → 保持空对象
             {"tool": "gather_more_signals", "args": {}, "risk_level": "L1"},
-            # 模型发明的目录外工具名 → 必须被过滤,不得进入提案
+            # 目录外工具保留给 W8 策略拒绝审计,后续不会进入 tool_actions
             {"tool": "totally_fake_tool", "args": {}, "risk_level": "L2"},
         ]
     }
     actions = _normalize_llm_actions(data)
-    assert len(actions) == 3
+    assert len(actions) == 4
     by_tool = {a["tool"]: a for a in actions}
-    assert "totally_fake_tool" not in by_tool
+    assert by_tool["totally_fake_tool"]["risk_level"] == "L3"
     assert by_tool["scale_db_pool"]["rollback_plan"]  # L2 自动补默认
     assert by_tool["isolate_slow_dependency"]["rollback_plan"]  # L3 空对象被补默认
     # L1 允许空 rollback

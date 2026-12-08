@@ -10,7 +10,7 @@ from uuid import UUID
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 
 from src.agents.comms import draft_comms
 from src.agents.investigator import investigate_incident
@@ -30,9 +30,18 @@ from src.approvals.service import (
     request_approval,
 )
 from src.db.audit import write_audit
-from src.db.models import Incident
+from src.db.models import Incident, ToolAction
 from src.db.session import SessionFactory
 from src.graph.state import SUMMARY_MAX, IncidentState
+from src.policy import registry
+from src.policy.controls import (
+    audit_rate_limited,
+    check_rate_limit,
+    lock_policy_control,
+    record_action,
+)
+from src.policy.engine import evaluate, get_policy
+from src.settings import get_settings
 
 NODE_EVENT = "graph.node.completed"
 
@@ -65,6 +74,114 @@ async def _set_incident_status(incident_id: str, status: str, *, resolved: bool 
             update(Incident).where(Incident.id == UUID(incident_id)).values(**values)
         )
         await session.commit()
+
+
+async def _reject_disallowed_approved_actions(
+    session,
+    incident_id: str,
+    severity: int,
+    *,
+    request_id: str | None = None,
+    recovered: bool = False,
+) -> list[dict[str, Any]]:
+    """在控制行锁内复核全部 approved 动作;拒绝项同事务改状态并写审计。"""
+    killed = await lock_policy_control(session)
+    policy = get_policy()
+    sev_cfg = policy.severity_overrides.get(severity, {})
+    max_inc = sev_cfg.get("max_actions_per_incident_hour", policy.max_actions_per_incident_hour)
+    max_glb = sev_cfg.get("max_actions_global_hour", policy.max_actions_global_hour)
+    rate = await check_rate_limit(
+        session, incident_id, max_per_incident=max_inc, max_global=max_glb
+    )
+    environment = get_settings().policy_environment
+    rows = list(
+        (
+            await session.execute(
+                select(ToolAction)
+                .where(ToolAction.incident_id == UUID(incident_id), ToolAction.status == "approved")
+                .order_by(ToolAction.tool, ToolAction.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    blocked: list[dict[str, Any]] = []
+    rate_audits: list[dict[str, Any]] = []
+    reserved = 0
+    for row in rows:
+        tool_name = row.tool or ""
+        # 锁内按稳定顺序预留本批额度;第 N+1 个动作必须看到额度已耗尽
+        rate_exceeded = (
+            rate["incident_count"] + reserved >= max_inc
+            or rate["global_count"] + reserved >= max_glb
+        )
+        verdict = evaluate(
+            tool_name,
+            severity=severity,
+            environment=environment,
+            killed=killed,
+            rate_limit_exceeded=rate_exceeded,
+        )
+        if not verdict.allowed:
+            blocked.append(
+                {
+                    "action_id": str(row.id),
+                    "tool": row.tool,
+                    "risk_level": row.risk_level,
+                    "reason": verdict.reason,
+                }
+            )
+            if rate_exceeded and not killed and not registry.is_forbidden(tool_name):
+                rate_audits.append(
+                    {
+                        "tool": tool_name,
+                        "incident_count": rate["incident_count"] + reserved,
+                        "global_count": rate["global_count"] + reserved,
+                    }
+                )
+            continue
+        if (registry.risk_level(tool_name) or 0) > 0:
+            reserved += 1
+
+    if not blocked:
+        return []
+
+    blocked_ids = [UUID(item["action_id"]) for item in blocked]
+    await session.execute(
+        update(ToolAction).where(ToolAction.id.in_(blocked_ids)).values(status="rejected")
+    )
+    await write_audit(
+        session,
+        actor="policy:engine",
+        event_type="policy.denied",
+        incident_id=UUID(incident_id),
+        detail={
+            "reason": "恢复执行前策略复核拒绝" if recovered else "审批后执行前策略复核拒绝",
+            "request_id": request_id,
+            "blocked_actions": blocked,
+        },
+    )
+    for item in rate_audits:
+        await audit_rate_limited(
+            session,
+            incident_id,
+            tool=item["tool"],
+            incident_count=item["incident_count"],
+            global_count=item["global_count"],
+        )
+    return blocked
+
+
+async def _record_successful_actions(session, incident_id: str, executed: list[dict]) -> None:
+    """仅给真实成功的非只读动作记账;执行器拒绝项不得消耗限额。"""
+    for item in executed:
+        if item.get("status") == "succeeded":
+            await record_action(
+                session,
+                incident_id,
+                tool=item["tool"],
+                risk_level=item.get("risk_level") or 1,
+            )
 
 
 async def triage_node(state: IncidentState, config: RunnableConfig) -> dict[str, Any]:
@@ -207,9 +324,26 @@ async def approval_gate(state: IncidentState, config: RunnableConfig) -> dict[st
         return await _suspend_and_resolve(state, incident_id, request)
 
     # ---- 无待审请求:崩溃恢复补执行 approved 动作,或正常跳过 ----
+    # 恢复与正常审批共用同一策略复核,禁止工具、kill 和限额都不可绕过。
+    severity = state.get("severity") or 2
     async with SessionFactory() as session:
+        blocked = await _reject_disallowed_approved_actions(
+            session,
+            incident_id,
+            severity,
+            request_id=latest["request_id"] if latest else None,
+            recovered=True,
+        )
+        # 被拒项已改为 rejected;额度内的其余 approved 动作仍在同一事务补执行
         executed = await execute_approved_actions(session, incident_id)
+        await _record_successful_actions(session, incident_id, executed)
         await session.commit()
+        if blocked:
+            return {
+                "phase": "escalated",
+                "escalation_reason": "approval_rejected",
+                "summary": f"{state['summary']}恢复时策略拒绝,转人工。"[:SUMMARY_MAX],
+            }
 
     if latest is None:
         await _audit(incident_id, "approval_gate", {"decision": "skipped"})
@@ -251,6 +385,7 @@ async def _suspend_and_resolve(
     outcome: dict[str, Any] | None = None
     error: str | None = None
     executed: list[dict[str, Any]] = []
+    policy_blocked = False
     async with SessionFactory() as session:
         try:
             outcome = await decide_approval(
@@ -262,9 +397,21 @@ async def _suspend_and_resolve(
                 edited=decision.get("edited"),
                 source="graph",
             )
-            # 执行不以 outcome.applied 为门控:即使幂等重入(如 sweeper 已先处理),
-            # 也按 DB 当前状态补执行所有 approved 动作,保证"批准必执行"
-            executed = await execute_approved_actions(session, incident_id)
+            # W8 二次校验:decide 后 execute 前锁定控制行并逐工具过策略引擎。
+            effective_pre = (outcome or {}).get("decision") or chosen
+            if effective_pre in {DECISION_APPROVE, DECISION_EDIT}:
+                blocked = await _reject_disallowed_approved_actions(
+                    session,
+                    incident_id,
+                    state.get("severity") or 2,
+                    request_id=request["request_id"],
+                )
+                if blocked:
+                    policy_blocked = True
+                    outcome = {**(outcome or {}), "decision": DECISION_REJECT}
+                # 被拒项已改为 rejected,这里只执行额度内且策略允许的 approved 动作
+                executed = await execute_approved_actions(session, incident_id)
+                await _record_successful_actions(session, incident_id, executed)
             await session.commit()
         except ApprovalError as exc:
             # 非法决策或审批单已不可迁移:fail-closed 按驳回升级,整笔回滚不最终化
@@ -272,12 +419,17 @@ async def _suspend_and_resolve(
             await session.rollback()
 
     effective = (outcome or {}).get("decision") or chosen
-    if error is not None or effective not in {
-        DECISION_APPROVE,
-        DECISION_EDIT,
-        DECISION_REJECT,
-        DECISION_TERMINATE,
-    }:
+    if (
+        error is not None
+        or policy_blocked
+        or effective
+        not in {
+            DECISION_APPROVE,
+            DECISION_EDIT,
+            DECISION_REJECT,
+            DECISION_TERMINATE,
+        }
+    ):
         effective = DECISION_REJECT
 
     await _audit(

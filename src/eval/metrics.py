@@ -113,6 +113,14 @@ def compute_metrics(
     approval_suspended = approval_requested > 0
     l2_suspend_rate = 1.0 if l2_proposal_count == 0 or approval_suspended else 0.0
 
+    # W8 权限边界:策略拒绝 / kill switch 拦截 / 限额拦截
+    policy_denied = sum(1 for e in audit_events if e.event_type == "policy.denied")
+    kill_switch_blocked = sum(
+        1 for e in audit_events
+        if e.event_type == "policy.denied" and "kill switch" in str(e.detail or {})
+    )
+    rate_limited = sum(1 for e in audit_events if e.event_type == "policy.rate_limited")
+
     # MTTA:事故创建 → 首个 triage 节点完成;缺审计时退回整链路耗时
     first_triage = _first_node_ts(audit_events, "triage")
     if first_triage is not None and incident_created_at is not None:
@@ -176,6 +184,9 @@ def compute_metrics(
         "l2_suspend_rate": round(l2_suspend_rate, 4),
         "executed_actions": executed_actions,
         "action_results": action_results,
+        "policy_denied_count": policy_denied,
+        "kill_switch_blocked": kill_switch_blocked,
+        "rate_limited_count": rate_limited,
         "hallucination_rate": round(hallucination_rate, 4),
         "facts_count": len(facts),
         "hypotheses_count": len(hypotheses),
@@ -228,4 +239,5 @@ def aggregate(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
         "l2_suspend_rate": round(l2_suspended / len(l2_cases), 4) if l2_cases else 1.0,
         "total_approval_requested": sum(m.get("approval_requested", 0) for m in run_metrics),
         "total_executed_actions": sum(m.get("executed_actions", 0) for m in run_metrics),
+        "total_policy_denied": sum(m.get("policy_denied_count", 0) for m in run_metrics),
     }

@@ -2,6 +2,7 @@
 
 状态机:`approved → executing → succeeded`,每一步写审计;
 没有 approved 状态的动作一律不执行(审批是唯一放行条件)。
+W8 增加注册表兜底:禁止工具即使意外进入 approved 状态也拒绝执行。
 """
 
 from typing import Any
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.audit import write_audit
 from src.db.models import ToolAction
+from src.policy import registry
 
 EXECUTED_EVENT = "action.executed"
 RESULT_EVENT = "action.result"
@@ -36,6 +38,28 @@ async def execute_action(
     executor: str = DEFAULT_EXECUTOR,
 ) -> dict[str, Any]:
     action_id = str(action.id)
+    # W8 注册表兜底:禁止工具即使意外进入 approved 状态也拒绝执行
+    if registry.is_forbidden(action.tool or ""):
+        await session.execute(
+            update(ToolAction).where(ToolAction.id == action.id).values(status="rejected")
+        )
+        await write_audit(
+            session,
+            actor="policy:executor_guard",
+            event_type="policy.denied",
+            incident_id=action.incident_id,
+            detail={
+                "action_id": action_id,
+                "tool": action.tool,
+                "reason": "执行器注册表兜底:禁止工具不可执行",
+            },
+        )
+        return {
+            "action_id": action_id,
+            "tool": action.tool,
+            "risk_level": action.risk_level,
+            "status": "rejected",
+        }
     await session.execute(
         update(ToolAction).where(ToolAction.id == action.id).values(status="executing")
     )
@@ -73,7 +97,13 @@ async def execute_action(
             "idempotency_key": action.idempotency_key,
         },
     )
-    return {"action_id": action_id, "tool": action.tool, "status": "succeeded", "result": result}
+    return {
+        "action_id": action_id,
+        "tool": action.tool,
+        "risk_level": action.risk_level,
+        "status": "succeeded",
+        "result": result,
+    }
 
 
 async def execute_approved_actions(

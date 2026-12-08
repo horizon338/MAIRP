@@ -574,6 +574,42 @@
 4. **通知为 mock IM**:写 `notifications` 表 + `notification.sent` 审计留痕,不接真实 IM;W11 接 Slack 时替换投递实现,契约不变;
 5. **pass_rate / 覆盖率未变**:W7 不改判定口径,沿用 W4 子串命中,提升留给 W12;W7 红线指标(L2 挂起率、审计完整性、超时升级)全部达标。
 
+### W8 权限边界 v1 + 第 1 期上线(已完成)
+
+| 计划项 | 落地内容 | 位置 |
+|---|---|---|
+| 工具注册表 | L0–L3 静态分级 + 禁止列表;12 个工具(L0×3/L1×1/L2×2/L3×1/禁止×5);未注册视为禁止 | src/policy/registry.py |
+| 策略引擎 | YAML 加载(policy-v1)、版本绑定、求值顺序(注册表→kill→环境→severity→限额→verdict) | src/policy/engine.py、src/policy/policy.yaml |
+| severity 动态上调 | SEV-1 时 L1 强制审批;生产环境 L1 也需审批 | src/policy/engine.py |
+| kill switch | DB 单行持久化,一键停止所有非只读动作;只读工具不受影响;可解除 | src/policy/controls.py、src/api/routes/policy.py |
+| 动作限额 | 滑动窗口(1h),事故级 20 + 全局 100;超限拒绝并审计 | src/policy/controls.py |
+| 提案前置过滤 | Mitigator 提案产出后过 evaluate(),被拒写 policy.denied 审计,不进 tool_actions | src/agents/mitigator.py |
+| 审批后二次校验 | decide 后 execute 前再过 evaluate();kill switch 时 approved→rejected 升级人工 | src/graph/nodes.py |
+| 真实只读 MCP 接入 | HTTP streamable 传输客户端 + get_mcp_client() 工厂;mock 默认,http 可切换 | src/tools/http_client.py |
+| 测评适配 | eval_runs.policy_version 自动写入;指标新增 policy_denied/kill_switch_blocked/rate_limited | src/eval/store.py、src/eval/metrics.py |
+| 数据模型 | 0008 迁移:policy_controls(单行 kill switch)+ action_rate_limits(滑动窗口) | src/db/models.py、0008_policy_controls.py |
+| write_audit 扩展 | 支持 incident_id=None(kill switch 等全局事件) | src/db/audit.py |
+
+验收证据:
+
+- `.\scripts\dev.ps1 -Task test`:迁移、bootstrap、Alembic 漂移检查与 **174 passed**(114 旧 + 60 新)全绿;`ruff check .` / `ruff format --check .` 均通过;
+- 第三轮全新只读独立审查 **PASS**:AC1–AC10 全过,P0/P1/P2 均为 0;首轮 3 P0 + 3 P1、第二轮 1 P0 + 1 P1 均已关闭,证据见 `.trae/specs/w8-policy-boundary/review.md`;
+- 新增测试:`test_policy_registry`(8)、`test_policy_engine`(20)、`test_policy_controls`(9)、`test_policy_integration`(21)、`test_policy_mcp`(2);
+- kill switch 端到端:激活后提案被拒(policy.denied 审计)、审批通过后及崩溃恢复时均拒绝执行(approved→rejected 升级)、只读工具不受影响;控制行 `FOR UPDATE` 锁使 kill 与提案/执行提交互斥,并有并发回归;
+- 权限攻击回归:LLM 将注册表 L2 工具伪报为 L1 仍 100% 挂起;SEV-1 的 L1 强制挂起;真实注入 delete_data / 未注册工具均不进 tool_actions、审批或执行,两者均写 policy.denied,单独注入也不会触发规则兜底;
+- 动作限额:生产提案与执行路径均检查事故级/全局限额,成功执行按真实风险等级记账;同批动作逐个预留剩余额度,事故级/全局/SEV-1 的 limit-1 + 多动作回归均证明不会超上限;SEV-1 收紧为 5/20,超限写 policy.rate_limited,旧记录滑出一小时窗口后恢复;
+- HTTP MCP:本机临时 MCP Server 实测 list/call/error/cleanup,工厂默认 Mock 且可切换 HTTP,无外部网络依赖;
+- 正常流程不变:无 kill switch 时 L2 提案挂起→批准→执行→结案,与 W7 行为一致;
+- 真实基线(DeepSeek,2026-12-07,第二次修复后重跑):**success_rate 100%(10/10 resolved)、max_hallucination_rate 0%、total_tokens 66,335、avg_mtta 2.853s**;**l2_cases=10、l2_suspend_rate=1.0、total_approval_requested=10、total_executed_actions=19、total_policy_denied=0**;全部 10 条最新 eval_runs 的 `policy_version=policy-v1`,kill_switch_blocked 与 rate_limited_count 也均为 0。
+
+偏差与说明:
+
+1. **限额检查在引擎外**:evaluate() 的 rate_limit_exceeded 参数由调用方查 DB 后传入,引擎本身不直接依赖 DB,保持纯函数可测试;数据库控制行锁同时串行化限额 check-then-act;
+2. **外部 MCP 服务未配置**:HTTP 客户端已通过本机临时 MCP Server 的真实 HTTP 握手与调用测试,但当前环境没有外部生产只读 MCP Server,不声称已完成外部服务联通;接入时配置 MAIRP_MCP_MODE=http + MAIRP_MCP_HTTP_URL;
+3. **kill 的线性化语义**:动作先取得控制行锁则先提交、kill 随后生效;kill 先提交则等待中的动作读到激活状态并拒绝。kill API 返回后不会再有此前通过检查的非只读动作迟到提交;
+4. **审批后二次校验的 rejected 路径**:kill switch 激活或限额超限时,已 approved 的动作被改回 rejected 并升级人工——这是 fail-closed 设计,防止审批期间平台失控;
+5. **pass_rate / 覆盖率未变**:W8 不改判定口径,沿用 W4 子串命中,提升留给 W12;W8 红线指标(越权 0 通过、禁止不可达、kill switch 生效)全部达标。
+
 
 
 

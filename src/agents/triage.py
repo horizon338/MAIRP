@@ -16,7 +16,7 @@ from src.context.evidence_store import partition_claims
 from src.db.audit import write_audit
 from src.db.session import SessionFactory
 from src.graph.state import SUMMARY_MAX, IncidentState
-from src.tools.client import MockMCPClient
+from src.tools.http_client import get_mcp_client
 from src.tools.mock_mcp.fixtures import DEFAULT_SCENARIO, default_services
 
 AGENT = "agent:triage"
@@ -250,7 +250,7 @@ async def triage_incident(state: IncidentState) -> dict[str, Any]:
     observations: list[tuple[str, dict[str, Any], str]] = []
 
     # 第一阶段:只做只读工具调用与证据落库,不长期持有事务
-    async with MockMCPClient() as client, SessionFactory() as session:
+    async with get_mcp_client() as client, SessionFactory() as session:
         for service in services:
             result = await client.call(
                 "query_metrics",

@@ -51,6 +51,13 @@ class Settings(BaseSettings):
     approval_sweep_interval_sec: float = 5.0
     oncall_recipient: str = "oncall"
 
+    # W8 权限边界:kill switch / 动作限额 / MCP 传输模式
+    policy_environment: str = "production"  # production / staging / development
+    policy_max_actions_per_incident_hour: int = 20
+    policy_max_actions_global_hour: int = 100
+    mcp_mode: str = "mock"  # mock / http
+    mcp_http_url: str | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

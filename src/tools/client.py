@@ -11,10 +11,14 @@ from typing import Any
 
 from mcp import Client
 
+from src.policy import registry
 from src.tools.mock_mcp.server import mock_server
 
-# 只读工具白名单:任何写操作都不在 Mock Server 中定义,这里再做一道客户侧校验
-READ_ONLY_TOOLS = frozenset({"query_metrics", "search_logs", "get_traces"})
+# W8:只读白名单由注册表统一管理;保留此集合做向后兼容断言
+READ_ONLY_TOOLS = frozenset(
+    name for name, spec in registry.TOOL_REGISTRY.items()
+    if spec.risk_level == 0 and not spec.forbidden
+)
 
 
 @dataclass(frozen=True)
@@ -45,7 +49,10 @@ class MockMCPClient:
         return sorted(tool.name for tool in result.tools)
 
     async def call(self, name: str, args: dict[str, Any] | None = None) -> ToolResult:
-        if name not in READ_ONLY_TOOLS:
+        # W8:统一走注册表校验,禁止能力与未注册工具一律拒绝
+        if registry.is_forbidden(name):
+            raise ValueError(f"工具被禁止或未注册:{name}")
+        if not registry.is_read_only(name):
             raise ValueError(f"工具不在只读白名单内:{name}")
         arguments = dict(args or {})
         result = await self._client.call_tool(name, arguments)

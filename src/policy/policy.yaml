@@ -1,0 +1,36 @@
+# W8 权限边界策略文件
+# 版本号变更即触发 eval_runs.policy_version 更新,可审计可回滚。
+version: "policy-v1"
+
+# 环境覆盖:不同环境下工具的额外约束
+environments:
+  production:
+    # 生产环境:L1 也需审批(比默认更严格)
+    l1_requires_approval: true
+  staging:
+    l1_requires_approval: false
+  development:
+    l1_requires_approval: false
+
+# 事故等级动态上调:SEV-1 时所有非只读动作强制转人工
+severity_overrides:
+  # severity=1 (SEV-1):L1 也强制审批,限额收紧
+  1:
+    force_approval_from: 1  # risk_level >= 1 的动作都需审批
+    max_actions_per_incident_hour: 5
+    max_actions_global_hour: 20
+  # severity=2 (SEV-2):L2+ 需审批(默认行为)
+  2:
+    force_approval_from: 2
+    max_actions_per_incident_hour: 20
+    max_actions_global_hour: 100
+  # severity=3 (SEV-3):L2+ 需审批(默认行为)
+  3:
+    force_approval_from: 2
+    max_actions_per_incident_hour: 20
+    max_actions_global_hour: 100
+
+# 默认限额(未被 severity_overrides 覆盖时使用)
+rate_limits:
+  max_actions_per_incident_hour: 20
+  max_actions_global_hour: 100
